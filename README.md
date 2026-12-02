@@ -38,7 +38,8 @@ played its cost is split and added to a running tab.
 - **Reminders and monthly notices.** Each court is reminded in the group at
   10am on the day and two hours before, tagging the players so each one is
   notified. The 2-hour reminder replaces the day's one, and the last is
-  deleted when the court ends. Larger balances get a private, itemised notice
+  deleted when the court ends. A reminder already out is edited when the
+  roster changes, so it always shows who is playing. Larger balances get a private, itemised notice
   once a month.
 - **A quiet group.** The group holds only the pinned board, the pinned tab, the
   next open court and at most one reminder per court. Typed bookings and

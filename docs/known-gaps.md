@@ -35,7 +35,12 @@ Found by review, none of them load-bearing enough to hold a release:
   finds out from the pinned board. Until 26 Nov 2026 they were tagged in a
   silent group message; the owner chose a quiet group over that backup.
 - A reminder's removal time is set when it is sent. A court moved or cancelled
-  afterwards keeps that reminder until the original court's end.
+  afterwards keeps that reminder until the original court's end, and a moved
+  court's reminder stops following the roster, since it names the old time.
+  If the move re-arms the reminders, the next one replaces it.
+- A reminder edited for a roster change notifies nobody: Telegram only notifies
+  the people tagged when a message is first sent. Somebody who joins after the
+  reminder is told by their own join confirmation instead.
 - A message the cleanup sweep cannot delete is retried on the next tick, but
   given up on a day past its due time so one wedged row cannot starve the queue behind
   it. That message then stays in the chat for good.

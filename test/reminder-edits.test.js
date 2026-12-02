@@ -168,3 +168,24 @@ it('moves the updates to the 2-hour reminder once it replaces the morning one', 
   expect(edited.map((request) => request.body.message_id)).toEqual([later.message_id]);
   expect(edited[0].body.text).toContain('@mel');
 });
+
+it('catches up a reminder whose roster changed while it was being sent', async () => {
+  bookCourt();
+  const send = globalThis.fetch;
+  vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+    const body = JSON.parse(init.body);
+    // Mel joins after the roster was read for the reminder but before it lands.
+    if (String(url).endsWith('/sendMessage') && body.text.includes('Squash today!')) {
+      sql.prepare(`INSERT INTO booking_players (booking_id, chat_id, user_id, slug, name, created_at)
+        VALUES (1, -123, 6, '@mel', '@mel', ?)`).run(now + 1);
+    }
+    return send(url, init);
+  }));
+  await runMaintenance(env, now);
+  const [sent] = groupSends().filter((request) => request.body.text.includes('Squash today!'));
+  expect(sent.body.text).not.toContain('@mel');
+  const caughtUp = requests.filter((request) => request.method === 'editMessageText'
+    && request.body.text.includes('Squash today!'));
+  expect(caughtUp).toHaveLength(1);
+  expect(caughtUp[0].body.text).toContain('@mel');
+});

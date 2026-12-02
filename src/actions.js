@@ -80,9 +80,11 @@ export async function seatPlayer(env, chatId, bookingId, slug, heads, actorId, {
     return { status: result.status, changed: false, alert: true, message: refusals[result.status] };
   }
   await afterwards(async () => {
-    await refreshReminders(env, result.booking.id);
-    await notifyRosterOfChange(env, chatId, result.booking, subject(candidate), 'added', heads)
-      .catch(noticeFailed);
+    await Promise.all([
+      refreshReminders(env, result.booking.id),
+      notifyRosterOfChange(env, chatId, result.booking, subject(candidate), 'added', heads)
+        .catch(noticeFailed),
+    ]);
     await updateBoard(env, chatId);
   }, defer);
   return {
@@ -111,9 +113,11 @@ export async function flipPlusOne(env, chatId, bookingId, playerRowId, { want, d
     return { status: result.status, changed: false, alert: true, message: refusals[result.status] };
   }
   await afterwards(async () => {
-    await refreshReminders(env, result.booking.id);
-    await notifyRosterOfChange(env, chatId, result.booking, subject(result.player), result.status)
-      .catch(noticeFailed);
+    await Promise.all([
+      refreshReminders(env, result.booking.id),
+      notifyRosterOfChange(env, chatId, result.booking, subject(result.player), result.status)
+        .catch(noticeFailed),
+    ]);
     await updateBoard(env, chatId);
   }, defer);
   const name = result.player.name;
@@ -142,9 +146,11 @@ export async function flipOwnerGuest(env, chatId, bookingId, actorId, { want, de
     return { status: result.status, changed: false, alert: true, message: refusals[result.status] };
   }
   await afterwards(async () => {
-    await refreshReminders(env, result.booking.id);
-    await notifyRosterOfChange(env, chatId, result.booking, subject(result.player, host), result.status)
-      .catch(noticeFailed);
+    await Promise.all([
+      refreshReminders(env, result.booking.id),
+      notifyRosterOfChange(env, chatId, result.booking, subject(result.player, host), result.status)
+        .catch(noticeFailed),
+    ]);
     await updateBoard(env, chatId);
   }, defer);
   return {
@@ -164,8 +170,10 @@ export async function kickPlayer(env, chatId, bookingId, playerRowId, { defer } 
     return { status: 'gone', changed: false, alert: true, message: 'That player has already gone.' };
   }
   await afterwards(async () => {
-    await refreshReminders(env, removed.booking.id);
-    await notifyRemovedPlayer(env, chatId, removed.player, removed.booking).catch(noticeFailed);
+    await Promise.all([
+      refreshReminders(env, removed.booking.id),
+      notifyRemovedPlayer(env, chatId, removed.player, removed.booking).catch(noticeFailed),
+    ]);
     await updateBoard(env, chatId);
   }, defer);
   return {

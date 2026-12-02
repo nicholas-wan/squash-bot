@@ -1430,6 +1430,15 @@ async function remindPublicly(env, booking, roster, headline, tz, { tracked = fa
       record,
       replaceEarlierReminder(env, chatId, booking, sent.result.message_id),
     ]);
+    // The roster was read before the send, and a join or leave in between
+    // looked for this reminder before it was recorded and found nothing to
+    // edit. Read again now that it is findable, and catch up if it moved.
+    if (tracked && sent.result.message_id) {
+      const current = await rosterFor(env, booking.id).catch(() => null);
+      if (current && reminderBody(head, current) !== reminderBody(head, roster)) {
+        await refreshReminders(env, booking.id);
+      }
+    }
     return 'sent';
   }
   if (sent.timedOut) return 'uncertain';
