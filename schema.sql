@@ -91,7 +91,11 @@ CREATE TABLE IF NOT EXISTS sent_messages (
   message_id INTEGER NOT NULL,
   is_ephemeral INTEGER NOT NULL DEFAULT 0,
   delete_after INTEGER NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  -- Set on a court's group reminder only, so it can be redrawn when the
+  -- roster changes: the court, and the message above the roster line.
+  booking_id INTEGER,
+  reminder_head TEXT
 );
 
 -- Telegram redelivers an update until the webhook answers 2xx, and a

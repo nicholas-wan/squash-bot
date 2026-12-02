@@ -19,7 +19,7 @@ import { serializedRedraw } from './redraw-queue.js';
 import { miniAppLink } from './miniapp-link.js';
 import { maintainAnnouncements, syncAnnouncements } from './announcements.js';
 import {
-  DELETE_SETTLED, deleteEphemeralMessage, deleteMessage, editReplyMarkup, escapeHtml,
+  DELETE_SETTLED, deleteEphemeralMessage, deleteMessage, editMessage, editReplyMarkup, escapeHtml,
   OK_MARKUP, removePublicCopy, sendMessage,
 } from './telegram.js';
 
@@ -364,6 +364,12 @@ export async function updateBooking(
     await resetReminders.run();
     await recordAudit(env, id, chatId, 'edited', from, sourceText, before, parsed);
   }
+  // A reminder already out names the old time, and the moved court gets its own.
+  // It stays in the group until it expires, but stops following the roster, so
+  // nobody joining the new time is drawn onto a message about the old one.
+  await env.DB.prepare('UPDATE sent_messages SET booking_id = NULL WHERE booking_id = ?')
+    .bind(id).run()
+    .catch((error) => console.log(`Reminder unlink for ${id} failed: ${error.stack || error}`));
   // A moved court is news to everyone on it: the re-armed reminders would say
   // so eventually, but not before somebody plans their evening around the old
   // time. Old details ride along so the change reads as a change.
@@ -1284,12 +1290,18 @@ export async function restoreBoardButtons(env, chatId, messageId, now = Date.now
 
 // A headline can depend on the court: the day's reminder for a morning court
 // goes out the evening before, and says so.
-function reminderHtml(booking, roster, headline, tz) {
+//
+// The part above the roster is kept with the sent reminder, so the roster line
+// can be redrawn under it when somebody joins or leaves afterwards.
+function reminderHead(booking, headline, tz) {
   const text = typeof headline === 'function' ? headline(booking, tz) : headline;
   return `🎾 <b>${escapeHtml(text)}</b>\n` +
     `${escapeHtml(courtName(booking))} · ${formatDate(booking.starts_at, tz)} · ` +
-    `${compactTimeRange(booking.starts_at, booking.ends_at, tz)}` +
-    (roster.length ? `\n👥 ${playerTags(roster)}` : '');
+    `${compactTimeRange(booking.starts_at, booking.ends_at, tz)}`;
+}
+
+function reminderBody(head, roster) {
+  return head + (roster.length ? `\n👥 ${playerTags(roster)}` : '');
 }
 
 // A reminder is only useful on the day it is about, so it is queued for removal
@@ -1395,12 +1407,27 @@ async function sendPrivately(env, chatId, html, userId, deleteAfter, options = {
 // landed, so it is not sent again); 'refused' when the group itself is gone
 // for good, which a retry every minute until the court starts would not fix;
 // or 'failed', which is worth another go on the next tick.
-async function remindPublicly(env, booking, roster, headline, tz) {
+//
+// With `tracked`, the reminder is linked to its court so refreshReminders can
+// redraw its roster. A booking from before rosters existed is not: its
+// reminder tags the booker, whom no roster lists.
+async function remindPublicly(env, booking, roster, headline, tz, { tracked = false } = {}) {
   const chatId = reachableChat(env, { chat_id: booking.chat_id }, booking.chat_id);
-  const sent = await sendMessage(env, chatId, reminderHtml(booking, roster, headline, tz));
+  const head = reminderHead(booking, headline, tz);
+  const sent = await sendMessage(env, chatId, reminderBody(head, roster));
   if (sent.ok && sent.result) {
+    const record = tracked && sent.result.message_id
+      ? saveCleanups(env, [env.DB.prepare(
+        `INSERT INTO sent_messages
+          (chat_id, receiver_user_id, message_id, is_ephemeral, delete_after, created_at,
+           booking_id, reminder_head)
+         VALUES (?, NULL, ?, 0, ?, ?, ?, ?)`
+      ).bind(
+        chatId, sent.result.message_id, reminderExpiry(booking, tz), Date.now(), booking.id, head
+      )])
+      : scheduleCleanup(env, chatId, sent.result, null, reminderExpiry(booking, tz));
     await Promise.all([
-      scheduleCleanup(env, chatId, sent.result, null, reminderExpiry(booking, tz)),
+      record,
       replaceEarlierReminder(env, chatId, booking, sent.result.message_id),
     ]);
     return 'sent';
@@ -1516,6 +1543,35 @@ async function purgeFinishedMessages(env, now) {
 
 const PURGE_PARALLEL = 6;
 
+// A reminder already in the group is rewritten when the court's roster changes,
+// so somebody who joins after it went out is on it and somebody who leaves is
+// not, without a second message. An edit notifies nobody, the newcomer
+// included; their join confirmation already told them. One redraw per court at
+// a time, each reading the roster when its turn comes, so two quick taps
+// cannot land the older roster last. Never throws: the roster change it follows
+// has already been saved and answered.
+export function refreshReminders(env, bookingId) {
+  return serializedRedraw(env.DB, `reminders:${bookingId}`, bookingId, async () => {
+    try {
+      const { results } = await env.DB.prepare(
+        `SELECT chat_id, message_id, reminder_head FROM sent_messages
+         WHERE booking_id = ? AND reminder_head IS NOT NULL`
+      ).bind(bookingId).all();
+      if (!results.length) return;
+      const roster = await rosterFor(env, bookingId);
+      await Promise.all(results.map(async (row) => {
+        const edited = await editMessage(env, row.chat_id, row.message_id,
+          reminderBody(row.reminder_head, roster));
+        if (!edited.ok && !/not modified/i.test(String(edited.description || ''))) {
+          console.log(`Reminder ${row.chat_id}/${row.message_id} not updated: ${edited.description}`);
+        }
+      }));
+    } catch (error) {
+      console.log(`Reminder update for booking ${bookingId} failed: ${error.stack || error}`);
+    }
+  });
+}
+
 // One claim per player, so someone who joins after the first reminder has gone
 // out still gets their own, and a failed send is retried only for that person.
 async function sendClaimedReminders(env, now, column, headline) {
@@ -1611,7 +1667,8 @@ async function remindClaimed(env, rows, taken, roster, zones, column, headline) 
   ).bind(booking.id).run();
   let outcome;
   try {
-    outcome = await remindPublicly(env, booking, roster, headline, zones[rows.indexOf(booking)]);
+    outcome = await remindPublicly(env, booking, roster, headline, zones[rows.indexOf(booking)],
+      { tracked: true });
   } catch (error) {
     console.log(`${column} reminder for booking ${booking.id} failed: ${error.stack || error}`);
     outcome = 'failed';

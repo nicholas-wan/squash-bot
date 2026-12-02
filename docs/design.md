@@ -284,7 +284,13 @@ so the 2-hour reminder replaces the day's one; the last is deleted when the
 court ends. That delete is best effort: if it fails, the new reminder still
 counts as sent and is never resent, and the old one goes at court end. Day
 reminders run before 2-hour ones in each tick, so a tick that finds both due
-leaves the 2-hour one up. Receipts clear at the end of the day they are about.
+leaves the 2-hour one up. A reminder in the group follows the roster: when somebody joins, leaves,
+brings a +1 or is taken off after it went out, it is edited to show the court
+as it now stands rather than a second one being sent. An edit notifies
+nobody, so a late joiner is not tagged afresh; their join confirmation has
+already told them. A moved court's old reminder stops following the roster,
+since it names the old time. Reminders sent before 3 Dec 2026 were never
+linked to their court and stay as they were. Receipts clear at the end of the day they are about.
 Telegram only guarantees a private message's deletion to a phone that is
 online at that moment, and court end reaches far more people than midnight
 did. Panels — the court list, Manage, a 🧾 tab breakdown — are working
