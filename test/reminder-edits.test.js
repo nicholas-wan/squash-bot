@@ -146,3 +146,25 @@ it('answers the tap even when Telegram will not take the edit', async () => {
   expect(sql.prepare('SELECT booking_id FROM sent_messages WHERE id = ?').get(reminder.id).booking_id)
     .toBe(1);
 });
+
+it('moves the updates to the 2-hour reminder once it replaces the morning one', async () => {
+  bookCourt();
+  const day = await sendReminder();
+  const twoHours = startsAt - 2 * HOUR;
+  sql.prepare('UPDATE bookings SET pre_reminder_sent = 0').run();
+  sql.prepare('UPDATE booking_players SET pre_reminder_sent = 0').run();
+  vi.setSystemTime(twoHours);
+  await runMaintenance(env, twoHours);
+  expect(requests.filter((request) => request.method === 'deleteMessage')
+    .map((request) => request.body.message_id)).toContain(day.message_id);
+  const [later] = sql.prepare('SELECT * FROM sent_messages WHERE booking_id = 1').all();
+  expect(later.reminder_head).toContain('Squash in 2 hours!');
+
+  requests.length = 0;
+  vi.setSystemTime(twoHours + 60000);
+  await move('join');
+  const edited = requests.filter((request) => request.method === 'editMessageText'
+    && request.body.text.includes('Squash'));
+  expect(edited.map((request) => request.body.message_id)).toEqual([later.message_id]);
+  expect(edited[0].body.text).toContain('@mel');
+});
