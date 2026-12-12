@@ -1,4 +1,5 @@
 import { runScheduledMaintenance } from './maintenance-schedule.js';
+import { bookingFromReceipt, receiptAttachment } from './activesg-receipt.js';
 import {
   addSlot, afterAnswer, flipOwnerGuest, flipPlusOne, kickPlayer, moveOwnSlot, seatPlayer,
   settleSlotMove,
@@ -6,16 +7,18 @@ import {
 import { handleMiniAppApi } from './miniapp-api.js';
 import { rememberLedgerIdentity } from './ledger-identity.js';
 import {
-  addPlayerView, authorizeBookingChange, boardButtonName, bookingPanelView, cancelBooking,
+  addBooking, addPlayerView, authorizeBookingChange, boardButtonName, BookingConflictError, bookingPanelView, cancelBooking,
   deletePanelView, receiptView,
   deliverSightedTabNotice, managerView, plusOneView,
   removePlayerView, restoreBoardButtons, runMaintenance, joinPickerView, updateBoard,
+  bookingScreenshot, screenshotListView,
 } from './bookings.js';
 import {
   defaultCapacity, forgetRole, isChatAdmin, isHouseholdPlayer, isOwner, knownPlayers, ownerName,
   rememberPlayer,
 } from './players.js';
 import { allowedChats } from './scope.js';
+import { BookingParseError } from './parser.js';
 import { formatMoney } from './pricing.js';
 import {
   adjustBalance, adjustmentNote, confirmSettleMarkup, draftAdjustment, matchAccount,
@@ -54,6 +57,7 @@ function helpHtml(env, chatId) {
     'Courts run <b>7am to 10pm</b>, so 9pm is the last slot.\n' +
     'No end time means one hour. If anything is missing or ambiguous, ' +
     'SquashBot asks with buttons and saves only after confirmation.\n\n' +
+    'Send an ActiveSG booking screenshot with <code>/book</code> as the caption to add it directly.\n\n' +
     `Every court holds <b>${defaultCapacity(env)} players</b> by default — tap ` +
     `${boardButtonName(env, chatId)} on the pinned board to join or leave. Group admins can open extra ` +
     'slots from <b>Manage bookings</b>.\n' +
@@ -65,6 +69,7 @@ function helpHtml(env, chatId) {
     '/debt +2 player reason — admins: add to or take off a debt\n' +
     '/debt undo — admins: remove a /debt entry made by mistake\n' +
     '/cancel ID — remove a booking\n' +
+    '/screenshots — find and view attached ActiveSG screenshots\n' +
     '/book [details] [@player or +1] — book with a player or guest';
 }
 
@@ -113,6 +118,8 @@ const boardRoutes = [
   { pattern: /^sb:delete:(\d+)(?::(r))?$/, handler: openDeleteConfirmation },
   { pattern: /^sb:cancel:(\d+)$/, handler: cancelFromPanel },
   { pattern: /^sb:keep:(\d+)$/, handler: keepFromReceipt },
+  { pattern: /^sb:screenshots$/, handler: openScreenshotList },
+  { pattern: /^sb:screenshot:(\d+)$/, handler: showBookingScreenshot },
   { pattern: /^sb:join$/, handler: openJoinPicker },
   { pattern: /^sb:(?:close|ok)(?::(\d+))?$/, handler: dismissTapped },
   { pattern: /^sb:full:(\d+)$/, handler: fullCourtToast },
@@ -517,6 +524,36 @@ async function sendCommandNote(env, msg, html, options = {}) {
   });
   await expirePanel(env, msg.chat.id, msg.from.id, delivery);
   return delivery;
+}
+
+async function showBookingScreenshot(env, callback, match) {
+  const chatId = callback.message.chat.id;
+  const userId = callback.from.id;
+  const screenshot = await bookingScreenshot(env, chatId, Number(match[1]), callback.from);
+  if (!screenshot) {
+    await answerCallback(env, callback.id, 'This screenshot is unavailable to you.', true);
+    return;
+  }
+  const mediaField = screenshot.screenshot_kind;
+  const sent = await telegram(env, mediaField === 'photo' ? 'sendPhoto' : 'sendDocument', {
+    chat_id: chatId, [mediaField]: screenshot.screenshot_file_id,
+    ephemeral_message_parameters: { receiver_user_id: userId, callback_query_id: callback.id },
+    disable_notification: true, protect_content: true, reply_markup: OK_MARKUP,
+  }, { timeoutMs: 7000 });
+  if (!sent.ok || !sent.result?.ephemeral_message_id) {
+    if (sent.ok && sent.result?.message_id) await removePublicCopy(env, chatId, sent.result.message_id);
+    await answerCallback(env, callback.id, 'The screenshot could not be opened privately. Try again.', true);
+    return;
+  }
+  await Promise.all([
+    answerCallback(env, callback.id),
+    expirePanel(env, chatId, userId, { status: 'private', sent }),
+  ]);
+}
+
+async function openScreenshotList(env, callback) {
+  await showPanel(env, callback, await screenshotListView(env, callback.message.chat.id, callback.from));
+  await answerCallback(env, callback.id);
 }
 
 function editSucceeded(result) {
@@ -984,13 +1021,12 @@ export async function handleUpdate(env, update, { identities = null } = {}) {
   }
 }
 
-// Whose identity an update records: the tapper, or the sender of a text
-// message — exactly the updates dispatchUpdate remembers somebody for.
+// Record the tapper or the sender of a text or receipt command.
 function updateSender(update) {
   const callback = update && update.callback_query;
   if (callback) return callback.message ? { chat: callback.message.chat, from: callback.from } : null;
   const msg = update && update.message;
-  if (!msg || !msg.text || !msg.chat || msg.pinned_message
+  if (!msg || !(msg.text || receiptAttachment(msg)) || !msg.chat || msg.pinned_message
     || msg.left_chat_member || msg.new_chat_members) return null;
   return { chat: msg.chat, from: msg.from };
 }
@@ -1035,6 +1071,26 @@ async function noticeSighting(env, update) {
     await deliverSightedTabNotice(env, source.chat.id, source.from);
   } catch (error) {
     console.log(`Sighted tab notice failed: ${error.stack || error}`);
+  }
+}
+
+async function bookReceipt(env, msg, attachment, captionArgs) {
+  try {
+    if (captionArgs) throw new BookingParseError('Use just /book as the screenshot caption.');
+    const booking = await bookingFromReceipt(env, attachment);
+    await addBooking(env, msg.chat.id, booking, msg.from, 'ActiveSG screenshot', {
+      screenshot: { fileId: attachment.file_id, kind: msg.photo?.length ? 'photo' : 'document' },
+    });
+  } catch (error) {
+    if (error instanceof BookingConflictError) {
+      await sendCommandNote(env, msg, 'That court and time overlap a booking already on the board.');
+    } else if (error instanceof BookingParseError) {
+      await sendCommandNote(env, msg, escapeHtml(error.message));
+    } else {
+      throw error;
+    }
+  } finally {
+    if (isPublicMessage(msg)) await clearSentMessage(env, msg, 'booking screenshot');
   }
 }
 
@@ -1086,8 +1142,9 @@ async function dispatchUpdate(env, update, identities = null) {
     if (chatAllowed(env, msg.chat)) await deleteMessage(env, msg.chat.id, msg.message_id);
     return;
   }
-  if (!msg || !msg.text || !chatAllowed(env, msg.chat)) return;
-  const text = msg.text.trim();
+  const attachment = !msg?.text && receiptAttachment(msg);
+  if (!(msg?.text || attachment) || !chatAllowed(env, msg.chat)) return;
+  const text = (attachment ? msg.caption : msg.text).trim();
   // Set once the original has been cleared, so a failure further down can hand
   // the wording back rather than leaving the sender with nothing to retype from.
   let clearedText = null;
@@ -1096,7 +1153,7 @@ async function dispatchUpdate(env, update, identities = null) {
 
   try {
     await settleIdentities(env, msg.chat, msg.from, identities);
-    if (await handleBookingReply(env, msg)) return;
+    if (!attachment && await handleBookingReply(env, msg)) return;
     if (!text.startsWith('/')) {
       // The original message goes as soon as its private form opens: the form
       // quotes it ("From: …"), so a misread booking can still be checked
@@ -1137,7 +1194,7 @@ async function dispatchUpdate(env, update, identities = null) {
     const mention = match[2] || null;
     const args = match[3].trim();
     const knownCommands = new Set([
-      'start', 'help', 'book', 'courts', 'cancel', 'tab', 'debt',
+      'start', 'help', 'book', 'courts', 'cancel', 'tab', 'debt', 'screenshots',
     ]);
     // A command addressed @another_bot is theirs, not this bot's — including
     // a /cancel or a /debt that happens to share a name. The username is one
@@ -1179,6 +1236,10 @@ async function dispatchUpdate(env, update, identities = null) {
       return;
     }
     if (command === 'book') {
+      if (attachment) {
+        await bookReceipt(env, msg, attachment, args);
+        return;
+      }
       let opened = null;
       // Like a typed booking, "/book <details>" goes as soon as the form opens,
       // which quotes it.
@@ -1190,6 +1251,11 @@ async function dispatchUpdate(env, update, identities = null) {
           await clearSentMessage(env, msg, 'command');
         }
       }
+      return;
+    }
+    if (command === 'screenshots') {
+      const [view] = await Promise.all([screenshotListView(env, msg.chat.id, msg.from), clearCommand]);
+      await sendCommandNote(env, msg, view.html, { replyMarkup: view.replyMarkup });
       return;
     }
     // Both refresh commands answer even when nothing changed: a command whose
@@ -1498,6 +1564,7 @@ export default {
       // the menu.
       const memberCommands = [
         { command: 'book', description: 'Add a court booking' },
+        { command: 'screenshots', description: 'Find and view booking screenshots' },
         { command: 'courts', description: 'Show or refresh the pinned court board' },
         { command: 'tab', description: 'Show or refresh the pinned money tab' },
         { command: 'help', description: 'Show examples' },

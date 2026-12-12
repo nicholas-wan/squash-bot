@@ -27,7 +27,8 @@ the bot's behaviour is in [design.md](design.md).
 | `DEFAULT_TIMEZONE` | Defaults to `Asia/Singapore` |
 | `MINI_APP_URL` | Optional. The Mini App's direct link from BotFather (`/newapp`), e.g. `https://t.me/<bot>/manage`. When set, the pinned board gets a ⚙️ Manage button that opens the app over the chat. Register the app with the URL `https://<your-worker>/app/` |
 
-The D1 database is bound as `DB`. Secrets: `BOT_TOKEN`, `WEBHOOK_SECRET`
+The D1 database is bound as `DB`. The Cloudflare Workers AI binding `AI`
+enables ActiveSG screenshot recognition. Secrets: `BOT_TOKEN`, `WEBHOOK_SECRET`
 (letters, numbers, `_`, `-` only), and `ADMIN_SECRET`. Promoting the bot can
 convert a basic group to a supergroup, which changes its id — `npx wrangler tail`
 logs the id of any chat the bot ignores.
@@ -184,10 +185,12 @@ npm run db:migrate:020
 npm run db:migrate:021
 npm run db:migrate:022
 npm run db:migrate:023
+npm run db:migrate:027
 npm run db:verify
 ```
 
-Run them in that order. Everything the migrations used to create now lives in
+Run them in that order. Migration 027 adds the Telegram screenshot reference
+and upload chat to each booking. Everything the migrations used to create now lives in
 `schema.sql`, leaving 002, 003, 005, 006, 016 (free courts), 022 (each
 court's latest reminder, `bookings.reminder_message_id`) and 023 (reminder
 edits) as `ALTER TABLE` alone, 004 as a

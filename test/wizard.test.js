@@ -78,7 +78,7 @@ function draftDb(state) {
           if (sql.startsWith('INSERT INTO bookings')) {
             // The conflict guard rides inside the insert; the allow flag is the
             // bound value the guard reads.
-            if (state.conflict && args[14] !== 1) return { meta: { changes: 0 } };
+            if (state.conflict && args.at(-5) !== 1) return { meta: { changes: 0 } };
             state.inserted = true;
             state.insertArgs = args;
             return { meta: { changes: 1, last_row_id: 9 } };

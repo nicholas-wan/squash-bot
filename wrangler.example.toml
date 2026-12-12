@@ -44,6 +44,9 @@ DEFAULT_CAPACITY = "3"
 [assets]
 directory = "./public"
 
+[ai]
+binding = "AI"
+
 # Run beside the database and Telegram's API, wherever the request came from.
 # Webhooks already arrive from Amsterdam, but a Mini App request comes from the
 # member's phone, which in Singapore meant a worker in Singapore paying a

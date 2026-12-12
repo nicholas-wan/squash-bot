@@ -111,7 +111,7 @@ export async function findBookingConflicts(
 }
 
 // The booker's receipt stays private; availability has its own group message.
-async function confirmToBooker(env, chatId, bookingId, booking, capacity, from, callbackQueryId) {
+async function confirmToBooker(env, chatId, bookingId, booking, capacity, from, callbackQueryId, hasScreenshot) {
   if (!from || !from.id) return;
   const tz = await getTimezone(env, chatId);
   const startsAt = booking.startsAt ?? booking.starts_at;
@@ -120,7 +120,7 @@ async function confirmToBooker(env, chatId, bookingId, booking, capacity, from, 
   // receipt Telegram could not keep private is removed rather than left up.
   await sendPrivately(env, chatId, receiptHtml(booking, roster, capacity, tz),
     from.id, endOfLocalDay(startsAt, tz),
-    { callbackQueryId, replyMarkup: receiptMarkup(bookingId) }
+    { callbackQueryId, replyMarkup: receiptMarkup(bookingId, hasScreenshot) }
   );
 }
 
@@ -144,11 +144,19 @@ function receiptHtml(booking, roster, capacity, tz) {
 // one message every booker has, so it carries the way out. The trailing :r
 // marks the confirmation as opened from a receipt, so its Keep button can put
 // the receipt back instead of opening Manage, which a member is refused.
-function receiptMarkup(bookingId) {
-  return { inline_keyboard: [[
-    OK_MARKUP.inline_keyboard[0][0],
-    { text: '🗑 Cancel booking', callback_data: `sb:delete:${bookingId}:r` },
-  ]] };
+function screenshotButton(bookingId, text = '📎 View screenshot') {
+  return { text, callback_data: `sb:screenshot:${bookingId}` };
+}
+
+function hasScreenshotInChat(booking, chatId) {
+  return Boolean(booking.screenshot_file_id) && booking.screenshot_chat_id === chatId;
+}
+
+function receiptMarkup(bookingId, hasScreenshot) {
+  const rows = [[OK_MARKUP.inline_keyboard[0][0],
+    { text: '🗑 Cancel booking', callback_data: `sb:delete:${bookingId}:r` }]];
+  if (hasScreenshot) rows.push([screenshotButton(bookingId)]);
+  return { inline_keyboard: rows };
 }
 
 // The receipt drawn again, for Keep booking on a cancel opened from it.
@@ -157,7 +165,7 @@ export async function receiptView(env, chatId, bookingId) {
   if (!booking) return null;
   return {
     html: receiptHtml(booking, roster, booking.capacity || DEFAULT_CAPACITY, tz),
-    replyMarkup: receiptMarkup(booking.id),
+    replyMarkup: receiptMarkup(booking.id, hasScreenshotInChat(booking, chatId)),
   };
 }
 
@@ -165,7 +173,7 @@ export async function addBooking(
   env, chatId, parsed, from, sourceText = null,
   {
     allowConflict = false, callbackQueryId = null, bookedFor = null, free = false, companions = {},
-    receipt = true, defer = null,
+    receipt = true, defer = null, screenshot = null,
   } = {}
 ) {
   const now = Date.now();
@@ -179,8 +187,8 @@ export async function addBooking(
     `INSERT INTO bookings
       (chat_id, court, starts_at, ends_at, reminder_at, reminder_sent, pre_reminder_at,
        pre_reminder_sent, capacity, created_by_user_id, created_by_name, source_text, created_at,
-       free)
-     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       free, screenshot_file_id, screenshot_kind, screenshot_chat_id)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
      WHERE ? = 1 OR NOT EXISTS (
        SELECT 1 FROM bookings
        WHERE chat_id = ? AND LOWER(TRIM(court)) = LOWER(TRIM(?))
@@ -195,6 +203,7 @@ export async function addBooking(
     // name the bot does not know carries no id, so only admins can cancel.
     bookedFor ? bookedFor.userId || null : from && from.id || null,
     bookedFor ? bookedFor.name : actorName(from), sourceText, now, free ? 1 : 0,
+    screenshot?.fileId ?? null, screenshot?.kind ?? null, screenshot ? chatId : null,
     allowConflict ? 1 : 0,
     dataChatId(env, chatId), parsed.court, parsed.endsAt, parsed.startsAt
   ).run();
@@ -246,7 +255,7 @@ export async function addBooking(
       console.log(`Board refresh after adding booking ${bookingId} failed: ${error.stack || error}`);
     }),
     !bookedFor && receipt
-      ? confirmToBooker(env, chatId, bookingId, parsed, capacity, from, callbackQueryId)
+      ? confirmToBooker(env, chatId, bookingId, parsed, capacity, from, callbackQueryId, Boolean(screenshot))
         .catch((error) => {
           console.log(`Receipt for booking ${bookingId} failed: ${error.stack || error}`);
         })
@@ -625,6 +634,9 @@ export async function joinPickerView(env, chatId, from, isAdmin = false, now = D
     }
     rows.push([{ text: '⚙️ Manage bookings', callback_data: 'sb:manage' }]);
   }
+  if (bookings.some((booking) => canListScreenshot(booking, chatId, from, isAdmin))) {
+    rows.push([{ text: '📎 Booking screenshots', callback_data: 'sb:screenshots' }]);
+  }
   rows.push([{ text: '➕ Add booking', callback_data: 'sb:add' }]);
   rows.push([{ text: '✕ Close', callback_data: 'sb:close' }]);
 
@@ -796,7 +808,7 @@ export async function managerView(env, chatId, now = Date.now()) {
     activeBookings(env, chatId, now), getTimezone(env, chatId),
   ]);
   const rows = bookings.map((booking) => [{
-    text: `✏️ ${bookingLabel(booking, tz)}`,
+    text: `${hasScreenshotInChat(booking, chatId) ? '📎' : '✏️'} ${bookingLabel(booking, tz)}`,
     callback_data: `sb:pick:${booking.id}`,
   }]);
   rows.push([{ text: '➕ Add booking', callback_data: 'sb:add' }]);
@@ -806,6 +818,28 @@ export async function managerView(env, chatId, now = Date.now()) {
       : `${MANAGER_HEADER}\n\nNothing booked yet.`,
     replyMarkup: { inline_keyboard: rows },
   };
+}
+
+function canListScreenshot(booking, chatId, from, admin) {
+  return hasScreenshotInChat(booking, chatId) && (admin || booking.created_by_user_id === from?.id);
+}
+
+export async function screenshotListView(env, chatId, from, now = Date.now()) {
+  const [bookings, tz, admin] = await Promise.all([
+    activeBookings(env, chatId, now), getTimezone(env, chatId), isChatAdmin(env, chatId, from),
+  ]);
+  const rows = bookings.filter((booking) => canListScreenshot(booking, chatId, from, admin))
+    .map((booking) => [screenshotButton(booking.id, `📎 ${bookingLabel(booking, tz)}`)]);
+  return {
+    html: rows.length ? '📎 <b>Booking screenshots</b>' : 'No upcoming booking screenshots are available to you here.',
+    replyMarkup: { inline_keyboard: [...rows, [CLOSE_BUTTON]] },
+  };
+}
+
+export async function bookingScreenshot(env, chatId, bookingId, from) {
+  const booking = await openBooking(env, chatId, bookingId);
+  if (!booking || !hasScreenshotInChat(booking, chatId)) return null;
+  return booking.created_by_user_id === from.id || await isChatAdmin(env, chatId, from) ? booking : null;
 }
 
 // The same courts and controls as the Manage panels, as plain data for the
@@ -916,6 +950,7 @@ export async function bookingPanelView(env, chatId, bookingId) {
     ],
     [{ text: '🕐 Change time', callback_data: `sb:edit:${booking.id}:t` }],
   ];
+  if (hasScreenshotInChat(booking, chatId)) rows.push([screenshotButton(booking.id)]);
   if (capacity < MAX_CAPACITY) {
     rows.push([{
       text: `👥 Admin: room for ${capacity + 1}`, callback_data: `sb:cap:${booking.id}`,

@@ -28,7 +28,10 @@ CREATE TABLE IF NOT EXISTS bookings (
   -- 1 when whoever booked it paid and is not charging anyone: never billed.
   free INTEGER NOT NULL DEFAULT 0,
   -- The court's latest group reminder, deleted when the next one posts.
-  reminder_message_id INTEGER
+  reminder_message_id INTEGER,
+  screenshot_file_id TEXT,
+  screenshot_kind TEXT CHECK (screenshot_kind IN ('photo', 'document')),
+  screenshot_chat_id INTEGER
 );
 
 -- Who is playing. slug is the stable identity: "u<telegram id>" for anyone who

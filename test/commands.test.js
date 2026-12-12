@@ -1529,10 +1529,10 @@ describe('Telegram commands', () => {
       request.body.commands.map((command) => command.command),
     ]));
     expect(byScope.get('default'))
-      .toEqual(['book', 'courts', 'tab', 'help', 'cancel', 'debt']);
-    expect(byScope.get('all_group_chats')).toEqual(['book', 'courts', 'tab', 'help']);
+      .toEqual(['book', 'screenshots', 'courts', 'tab', 'help', 'cancel', 'debt']);
+    expect(byScope.get('all_group_chats')).toEqual(['book', 'screenshots', 'courts', 'tab', 'help']);
     expect(byScope.get('all_chat_administrators'))
-      .toEqual(['book', 'courts', 'tab', 'help', 'cancel', 'debt']);
+      .toEqual(['book', 'screenshots', 'courts', 'tab', 'help', 'cancel', 'debt']);
     // An ephemeral command has no public copy the bot may delete, so it sat in
     // the sender's chat for good. Registered plainly, it is cleared. /debt alone
     // stays ephemeral: it names a player, an amount and a reason.

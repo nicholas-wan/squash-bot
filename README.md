@@ -182,9 +182,27 @@ tmr c4 2100
 No end time means one hour. The bot replies privately with a form to confirm,
 then updates the pinned board.
 
+To import an existing ActiveSG squash booking, attach its screenshot (photo,
+JPEG or PNG) in the group and use `/book` as the caption. The bot reads the
+court, date and time, adds the booking directly to the board, then sends a
+private receipt with **View screenshot** and **Cancel booking**. A screenshot
+with only a start time uses a one-hour slot. If the details are unreadable or
+the slot overlaps an existing booking, the bot replies privately.
+
+Use `/screenshots` in that group to see upcoming bookings with screenshots.
+Bookers can view their own uploads, and group admins can view the group's
+uploads. Admins also see a paperclip next to those bookings in **Manage
+bookings** in Telegram. The screenshot opens privately.
+
+Screenshot import uses the `AI` binding from `wrangler.example.toml`. The
+Worker sends the image to Cloudflare Workers AI for recognition and keeps the
+Telegram file reference with the booking until it ends or is cancelled.
+You can crop out personal details before sending.
+
 | Command | Who | What it does |
 |---|---|---|
 | `/book [details] [@player or +1]` | Everyone | Add a booking; tag a player or bring a guest |
+| `/screenshots` | Everyone | Privately find and view available booking screenshots |
 | `/courts` | Everyone | Refresh the pinned board |
 | `/tab` | Everyone | Refresh the pinned tab, or show your own breakdown once everyone has settled |
 | `/help`, `/start` | Everyone | Show examples |
