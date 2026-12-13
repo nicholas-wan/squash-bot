@@ -39,6 +39,19 @@ async function launch(id, hidden) {
   return { events, document, tg, fetch, screen: () => runInContext('state.screen', context) };
 }
 
+it('keeps the outline up for a linked screenshot instead of drawing the list first', async () => {
+  const { events, document, tg, screen } = await launch(2, true);
+  // The list has been read, but a link to one screenshot must not open on it.
+  expect(screen()).toBe('loading');
+  document.hidden = false;
+  tg.isActive = true;
+  await events.activated();
+  expect(screen()).toBe('proof');
+  // The list is underneath, for Back and Done.
+  events.deactivated();
+  expect(screen()).toBe('screenshots');
+});
+
 it('waits for the visible Mini App and opens only the requested image once', async () => {
   const { events, document, tg, fetch, screen } = await launch(2, true);
   expect(fetch).toHaveBeenCalledTimes(1);

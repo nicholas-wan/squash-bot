@@ -484,9 +484,9 @@ let pendingProof = null;
 // for both signals before fetching the photo, then consume the intent once.
 function openWhenVisible() {
   if (!pendingProof || document.hidden || tg.isActive === false) return;
-  const { entry, screen } = pendingProof;
+  const { entry, screen, under } = pendingProof;
   pendingProof = null;
-  if (screen === state) return openProof(entry, null);
+  if (screen === state) return openProof(entry, null, under);
 }
 function hideProof() {
   proofGeneration++;
@@ -796,23 +796,32 @@ function screenshots() {
   ] : notice('image', 'No screenshots', 'No active screenshots are available to you in this group.')];
 }
 
-async function openProof(entry, button) {
+// A link to one screenshot opens on that screenshot: the list it belongs to
+// is read but not drawn, and `under` carries it here. The outline stays up
+// until the image arrives, and the list goes beneath it for Back and Done.
+// Anything short of the image falls back to drawing that list, so the link
+// never ends on an outline.
+async function openProof(entry, button, under = null) {
   pendingProof = null;
   const generation = ++proofGeneration;
   const shown = state;
   const started = Date.now();
   const result = await run(button, () => api('GET', 'screenshots/' + entry.id));
+  const showList = () => { if (under && state === shown) go('screenshots', under, false); };
   if (!result || state !== shown || generation !== proofGeneration || document.hidden
-      || tg.isActive === false || blockedBy(result)) return;
+      || tg.isActive === false) return showList();
+  if (blockedBy(result)) return;
   const delay = result.remaining - (Date.now() - started);
   if (!result.blob || !(delay > 0)) {
+    showList();
     toast(result.message || 'Screenshot unavailable.', 'error');
     refresh();
     return;
   }
   if (inTelegram && tg.expand) tg.expand();
   const url = URL.createObjectURL(result.blob);
-  go('proof', { entry, url, until: Date.now() + delay });
+  if (under) trail = [{ screen: 'screenshots', ...under }];
+  go('proof', { entry, url, until: Date.now() + delay }, !under);
   const photo = state;
   photo.accessTimer = setTimeout(() => checkProofAccess(photo), 60000);
   photo.timer = setTimeout(() => { if (state === photo) back(); }, Math.min(delay, 2147483647));
@@ -1366,17 +1375,25 @@ function person() {
 // nothing behind it to fall back to, so it gets a screen with Try again; any
 // later one leaves the current screen as it is and says why.
 async function loadRoot(screen, path, push) {
+  const result = await readRoot(path);
+  if (!result) return false;
+  go(screen, { data: result }, push);
+  return true;
+}
+
+// A root screen's answer without drawing it, or null once the failure has
+// been shown.
+async function readRoot(path) {
   const result = await run(null, () => api('GET', path));
-  if (result && blockedBy(result)) return false;
+  if (result && blockedBy(result)) return null;
   if (!result || !result.ok) {
     const message = (result && result.message)
       || 'Could not reach SquashBot. Check your connection and try again.';
     if (['loading', 'failed'].includes(state.screen)) go('failed', { message }, false);
     else if (result) toast(message, 'error');
-    return false;
+    return null;
   }
-  go(screen, { data: result }, push);
-  return true;
+  return result;
 }
 
 function loadTab(push = true) {
@@ -1574,17 +1591,25 @@ async function start() {
   }
   const courtId = (startParam.match(/_b(\d+)$/) || [])[1];
   if (/_screenshots(?:_\d+)?$/.test(startParam)) {
-    const loaded = await loadRoot('screenshots', 'screenshots', false);
+    const listed = await readRoot('screenshots');
     window.earlyFetch = null;
-    if (!loaded) return;
+    if (!listed) return;
     const requested = startParam.match(/_screenshots_(\d+)$/);
-    const entries = state.data.entries;
-    const entry = requested ? entries.find(item => item.id === Number(requested[1]))
-      : entries.length === 1 ? entries[0] : null;
-    if (entry) {
-      pendingProof = { entry, screen: state };
-      await openWhenVisible();
-    } else if (requested) toast('This screenshot is no longer available to you.', 'error');
+    const entry = requested ? listed.entries.find(item => item.id === Number(requested[1]))
+      : listed.entries.length === 1 ? listed.entries[0] : null;
+    if (!entry) {
+      go('screenshots', { data: listed }, false);
+      if (requested) toast('This screenshot is no longer available to you.', 'error');
+      return;
+    }
+    // Straight to the image. Drawing the list first made every link open
+    // through two screens; it waits underneath instead (see openProof).
+    if (state.shape !== 'photo') {
+      state.shape = 'photo';
+      render(true);
+    }
+    pendingProof = { entry, screen: state, under: { data: listed } };
+    await openWhenVisible();
     return;
   }
   if (/_tab$/.test(startParam) || query.has('tab')) {
