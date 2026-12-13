@@ -28,8 +28,16 @@ CREATE TABLE IF NOT EXISTS bookings (
   -- 1 when whoever booked it paid and is not charging anyone: never billed.
   free INTEGER NOT NULL DEFAULT 0,
   -- The court's latest group reminder, deleted when the next one posts.
-  reminder_message_id INTEGER
+  reminder_message_id INTEGER,
+  reminder_generation INTEGER NOT NULL DEFAULT 0,
+  reminder_claim_token TEXT,
+  pre_reminder_claim_token TEXT,
+  screenshot_file_id TEXT,
+  screenshot_kind TEXT CHECK (screenshot_kind IN ('photo', 'document')),
+  screenshot_chat_id INTEGER,
+  creation_token TEXT
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_booking_creation ON bookings(creation_token);
 
 -- Who is playing. slug is the stable identity: "u<telegram id>" for anyone who
 -- taps a button, "n<name>" for a default player who never does.
@@ -82,6 +90,16 @@ CREATE TABLE IF NOT EXISTS booking_drafts (
   created_at INTEGER NOT NULL
 );
 
+-- Crops awaiting explicit screenshot verification stay out of the schedule.
+CREATE TABLE IF NOT EXISTS receipt_review_crops (
+  draft_id INTEGER PRIMARY KEY,
+  jpeg BLOB CHECK (length(jpeg) BETWEEN 1 AND 800000),
+  expires_at INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS drop_receipt_review AFTER DELETE ON booking_drafts BEGIN
+  DELETE FROM receipt_review_crops WHERE draft_id = OLD.id;
+END;
+
 -- Reminders are tidied away once their day is over. Telegram cannot list a
 -- bot's own messages, so each one is recorded here when it is sent.
 CREATE TABLE IF NOT EXISTS sent_messages (
@@ -92,10 +110,22 @@ CREATE TABLE IF NOT EXISTS sent_messages (
   is_ephemeral INTEGER NOT NULL DEFAULT 0,
   delete_after INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
-  -- Set on a court's group reminder only, so it can be redrawn when the
-  -- roster changes: the court, and the message above the roster line.
+  -- Group reminders and private screenshot views link to the court.
+  -- Only reminders have a header for roster edits.
   booking_id INTEGER,
-  reminder_head TEXT
+  reminder_head TEXT,
+  -- Roster triggers advance the revision before Telegram is contacted. A
+  -- successful redraw acknowledges its snapshot; newer work stays pending.
+  reminder_revision INTEGER NOT NULL DEFAULT 1,
+  reminder_synced_revision INTEGER NOT NULL DEFAULT 0,
+  reminder_retry_at INTEGER NOT NULL DEFAULT 0,
+  reminder_edit_token TEXT,
+  reminder_edit_until INTEGER NOT NULL DEFAULT 0,
+  -- Owner/generation survive unlinking a moved court's reminder. Phase 2
+  -- outranks phase 1 even when Telegram returns their sends out of order.
+  reminder_owner_id INTEGER,
+  reminder_key TEXT,
+  reminder_phase INTEGER NOT NULL DEFAULT 0
 );
 
 -- Telegram redelivers an update until the webhook answers 2xx, and a
@@ -259,6 +289,14 @@ AFTER UPDATE ON bookings BEGIN
   UPDATE maintenance_schedule SET next_due = 0, revision = revision + 1 WHERE id = 1;
 END;
 
+CREATE TRIGGER IF NOT EXISTS reminder_booking_generation
+AFTER UPDATE OF court, starts_at, ends_at, reminder_at, pre_reminder_at ON bookings
+WHEN NEW.court IS NOT OLD.court OR NEW.starts_at IS NOT OLD.starts_at OR NEW.ends_at IS NOT OLD.ends_at
+  OR NEW.reminder_at IS NOT OLD.reminder_at OR NEW.pre_reminder_at IS NOT OLD.pre_reminder_at BEGIN
+  UPDATE bookings SET reminder_generation = OLD.reminder_generation + 1,
+    reminder_claim_token = NULL, pre_reminder_claim_token = NULL WHERE id = NEW.id;
+END;
+
 CREATE TRIGGER IF NOT EXISTS schedule_bookings_delete
 AFTER DELETE ON bookings BEGIN
   UPDATE maintenance_schedule SET next_due = 0, revision = revision + 1 WHERE id = 1;
@@ -307,6 +345,46 @@ END;
 CREATE TRIGGER IF NOT EXISTS schedule_sent_messages_delete
 AFTER DELETE ON sent_messages BEGIN
   UPDATE maintenance_schedule SET revision = revision + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS schedule_reminder_revision
+AFTER UPDATE OF reminder_revision ON sent_messages
+WHEN NEW.reminder_revision > NEW.reminder_synced_revision AND NEW.booking_id IS NOT NULL BEGIN
+  UPDATE maintenance_schedule SET next_due = 0, revision = revision + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS schedule_reminder_retry
+AFTER UPDATE OF reminder_retry_at ON sent_messages
+WHEN NEW.reminder_revision > NEW.reminder_synced_revision AND NEW.booking_id IS NOT NULL BEGIN
+  UPDATE maintenance_schedule SET next_due = MIN(next_due, NEW.reminder_retry_at),
+    revision = revision + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS schedule_reminder_lease
+AFTER UPDATE OF reminder_edit_until ON sent_messages
+WHEN NEW.reminder_revision > NEW.reminder_synced_revision AND NEW.booking_id IS NOT NULL BEGIN
+  UPDATE maintenance_schedule SET next_due = MIN(next_due, MAX(NEW.reminder_retry_at, NEW.reminder_edit_until)),
+    revision = revision + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS reminder_roster_insert
+AFTER INSERT ON booking_players BEGIN
+  UPDATE sent_messages SET reminder_revision = reminder_revision + 1, reminder_retry_at = 0
+  WHERE booking_id = NEW.booking_id AND reminder_head IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS reminder_roster_delete
+AFTER DELETE ON booking_players BEGIN
+  UPDATE sent_messages SET reminder_revision = reminder_revision + 1, reminder_retry_at = 0
+  WHERE booking_id = OLD.booking_id AND reminder_head IS NOT NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS reminder_roster_update
+AFTER UPDATE OF booking_id, user_id, slug, name, heads ON booking_players
+WHEN NEW.booking_id IS NOT OLD.booking_id OR NEW.user_id IS NOT OLD.user_id
+  OR NEW.slug IS NOT OLD.slug OR NEW.name IS NOT OLD.name OR NEW.heads IS NOT OLD.heads BEGIN
+  UPDATE sent_messages SET reminder_revision = reminder_revision + 1, reminder_retry_at = 0
+  WHERE booking_id IN (OLD.booking_id, NEW.booking_id) AND reminder_head IS NOT NULL;
 END;
 
 CREATE TRIGGER IF NOT EXISTS schedule_pending_refreshes_insert
@@ -472,3 +550,191 @@ UPDATE ledger SET
     WHERE a.chat_id = ledger.chat_id AND a.slug = ledger.slug AND a.user_id > 0)
 WHERE user_id IS NULL AND EXISTS (SELECT 1 FROM ledger_identity_aliases a
   WHERE a.chat_id = ledger.chat_id AND a.slug = ledger.slug AND a.user_id > 0);
+-- Durable, actor-bound receipts for reversing one successful Join or Leave.
+CREATE TABLE IF NOT EXISTS slot_undos (
+  token TEXT PRIMARY KEY,
+  booking_id INTEGER NOT NULL,
+  chat_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  actor_slug TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('join', 'leave')),
+  before_state TEXT NOT NULL,
+  after_state TEXT,
+  active INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_slot_undos_booking ON slot_undos (booking_id);
+
+-- Pending receipts are captured before their mutation, then activated in the
+-- same transaction. Only a later mutation invalidates an active receipt.
+CREATE TRIGGER IF NOT EXISTS trg_slot_undos_player_insert AFTER INSERT ON booking_players
+BEGIN
+  DELETE FROM slot_undos WHERE active = 1 AND booking_id = NEW.booking_id
+    AND (user_id = NEW.user_id OR actor_slug = NEW.slug);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_slot_undos_player_delete AFTER DELETE ON booking_players
+BEGIN
+  DELETE FROM slot_undos WHERE active = 1 AND booking_id = OLD.booking_id
+    AND (user_id = OLD.user_id OR actor_slug = OLD.slug);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_slot_undos_player_update
+AFTER UPDATE OF booking_id, chat_id, user_id, slug, name, added_by_user_id, heads, created_at ON booking_players
+WHEN OLD.booking_id IS NOT NEW.booking_id OR OLD.chat_id IS NOT NEW.chat_id
+  OR OLD.user_id IS NOT NEW.user_id OR OLD.slug IS NOT NEW.slug OR OLD.name IS NOT NEW.name
+  OR OLD.added_by_user_id IS NOT NEW.added_by_user_id OR OLD.heads IS NOT NEW.heads
+  OR OLD.created_at IS NOT NEW.created_at
+BEGIN
+  DELETE FROM slot_undos WHERE active = 1 AND (
+    (booking_id = OLD.booking_id AND (user_id = OLD.user_id OR actor_slug = OLD.slug))
+    OR (booking_id = NEW.booking_id AND (user_id = NEW.user_id OR actor_slug = NEW.slug))
+  );
+END;
+CREATE TRIGGER IF NOT EXISTS trg_slot_undos_booking_delete AFTER DELETE ON bookings
+BEGIN
+  DELETE FROM slot_undos WHERE booking_id = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_slot_undos_booking_update
+AFTER UPDATE OF chat_id, court, starts_at, ends_at ON bookings
+WHEN OLD.chat_id IS NOT NEW.chat_id OR OLD.court IS NOT NEW.court
+  OR OLD.starts_at IS NOT NEW.starts_at OR OLD.ends_at IS NOT NEW.ends_at
+BEGIN
+  DELETE FROM slot_undos WHERE booking_id = OLD.id;
+END;
+CREATE TABLE IF NOT EXISTS private_notice_retries (
+  id TEXT PRIMARY KEY,
+  booking_id INTEGER NOT NULL,
+  chat_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  actor_id INTEGER NOT NULL,
+  actor_key TEXT NOT NULL DEFAULT '',
+  actor_revision INTEGER NOT NULL DEFAULT 0,
+  allow_absent INTEGER NOT NULL DEFAULT 0,
+  booking_key TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL,
+  claim_token TEXT,
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  outcome TEXT,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_private_notice_due ON private_notice_retries (state, next_attempt_at);
+CREATE TRIGGER IF NOT EXISTS schedule_private_notice_insert AFTER INSERT ON private_notice_retries
+BEGIN
+  UPDATE maintenance_schedule SET next_due = 0, revision = revision + 1 WHERE id = 1;
+END;
+
+-- A recipient's unrelated roster change must not invalidate another actor's
+-- event. These versions fence only the player whose action is being reported.
+CREATE TABLE IF NOT EXISTS private_notice_actor_versions (
+  booking_id INTEGER NOT NULL,
+  actor_key TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (booking_id, actor_key)
+);
+CREATE TRIGGER IF NOT EXISTS private_notice_actor_insert AFTER INSERT ON booking_players
+BEGIN
+  INSERT INTO private_notice_actor_versions (booking_id, actor_key, revision)
+    VALUES (NEW.booking_id, CASE WHEN NEW.user_id IS NOT NULL THEN 'u' || NEW.user_id ELSE 's' || NEW.slug END, 1)
+    ON CONFLICT (booking_id, actor_key) DO UPDATE SET revision = revision + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS private_notice_actor_delete AFTER DELETE ON booking_players
+BEGIN
+  INSERT INTO private_notice_actor_versions (booking_id, actor_key, revision)
+    VALUES (OLD.booking_id, CASE WHEN OLD.user_id IS NOT NULL THEN 'u' || OLD.user_id ELSE 's' || OLD.slug END, 1)
+    ON CONFLICT (booking_id, actor_key) DO UPDATE SET revision = revision + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS private_notice_actor_update
+AFTER UPDATE OF booking_id, user_id, slug, name, heads ON booking_players
+WHEN OLD.booking_id IS NOT NEW.booking_id OR OLD.user_id IS NOT NEW.user_id
+  OR OLD.slug IS NOT NEW.slug OR OLD.name IS NOT NEW.name OR OLD.heads IS NOT NEW.heads
+BEGIN
+  INSERT INTO private_notice_actor_versions (booking_id, actor_key, revision)
+    VALUES (OLD.booking_id, CASE WHEN OLD.user_id IS NOT NULL THEN 'u' || OLD.user_id ELSE 's' || OLD.slug END, 1)
+    ON CONFLICT (booking_id, actor_key) DO UPDATE SET revision = revision + 1;
+  INSERT INTO private_notice_actor_versions (booking_id, actor_key, revision)
+    SELECT NEW.booking_id, CASE WHEN NEW.user_id IS NOT NULL THEN 'u' || NEW.user_id ELSE 's' || NEW.slug END, 1
+    WHERE OLD.booking_id IS NOT NEW.booking_id OR OLD.user_id IS NOT NEW.user_id OR OLD.slug IS NOT NEW.slug
+    ON CONFLICT (booking_id, actor_key) DO UPDATE SET revision = revision + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS private_notice_actor_changed AFTER UPDATE ON private_notice_actor_versions
+BEGIN
+  UPDATE private_notice_retries SET state = 'done', outcome = 'obsolete'
+    WHERE booking_id = NEW.booking_id AND actor_key = NEW.actor_key
+      AND actor_revision <> NEW.revision AND state = 'pending';
+END;
+CREATE TRIGGER IF NOT EXISTS private_notice_actor_created AFTER INSERT ON private_notice_actor_versions
+BEGIN
+  UPDATE private_notice_retries SET state = 'done', outcome = 'obsolete'
+    WHERE booking_id = NEW.booking_id AND actor_key = NEW.actor_key
+      AND actor_revision <> NEW.revision AND state = 'pending';
+END;
+CREATE TRIGGER IF NOT EXISTS private_notice_actor_booking_delete AFTER DELETE ON bookings
+BEGIN
+  DELETE FROM private_notice_actor_versions WHERE booking_id = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS schedule_private_notice_update
+AFTER UPDATE OF state, next_attempt_at, lease_until ON private_notice_retries
+BEGIN
+  UPDATE maintenance_schedule SET next_due = 0, revision = revision + 1 WHERE id = 1;
+END;
+
+-- Only the cropped booking details are retained. Do not select the
+-- image with every board, billing and reminder query.
+CREATE TABLE IF NOT EXISTS booking_screenshot_crops (
+  booking_id INTEGER PRIMARY KEY,
+  jpeg BLOB NOT NULL CHECK (length(jpeg) BETWEEN 1 AND 800000)
+);
+CREATE TRIGGER IF NOT EXISTS drop_booking_crop AFTER DELETE ON bookings BEGIN
+  DELETE FROM booking_screenshot_crops WHERE booking_id = OLD.id;
+  UPDATE sent_messages SET delete_after = MIN(delete_after, unixepoch() * 1000)
+    WHERE booking_id = OLD.id AND is_ephemeral = 1 AND reminder_head IS NULL;
+END;
+CREATE TRIGGER IF NOT EXISTS detach_booking_crop AFTER UPDATE OF screenshot_file_id ON bookings
+WHEN NEW.screenshot_file_id IS NULL AND OLD.screenshot_file_id IS NOT NULL BEGIN
+  DELETE FROM booking_screenshot_crops WHERE booking_id = OLD.id;
+  UPDATE sent_messages SET delete_after = MIN(delete_after, unixepoch() * 1000)
+    WHERE booking_id = OLD.id AND is_ephemeral = 1 AND reminder_head IS NULL;
+END;
+
+-- Only a committed move has a proof. Undo consumes its original receipt,
+-- so its independent operation id must survive until the booking changes.
+CREATE TABLE IF NOT EXISTS slot_move_proofs (
+  operation TEXT PRIMARY KEY,
+  booking_id INTEGER NOT NULL,
+  chat_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  generation INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('joined','left')),
+  heads INTEGER NOT NULL,
+  undo_token TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_slot_proofs_booking ON slot_move_proofs(booking_id);
+CREATE TRIGGER IF NOT EXISTS drop_slot_proofs AFTER DELETE ON bookings BEGIN
+  DELETE FROM slot_move_proofs WHERE booking_id = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS expire_slot_proofs AFTER UPDATE OF chat_id,court,starts_at,ends_at ON bookings
+WHEN OLD.chat_id IS NOT NEW.chat_id OR OLD.court IS NOT NEW.court
+  OR OLD.starts_at IS NOT NEW.starts_at OR OLD.ends_at IS NOT NEW.ends_at
+BEGIN
+  DELETE FROM slot_move_proofs WHERE booking_id = OLD.id;
+END;
+
+-- A picker can submit more than one court before its first edit lands.
+-- Only the winning court edits it. Other courts get separate private receipts.
+CREATE TABLE IF NOT EXISTS slot_panel_claims (
+  chat_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  panel_id TEXT NOT NULL,
+  booking_id INTEGER NOT NULL,
+  owner TEXT NOT NULL,
+  lease_until INTEGER NOT NULL,
+  PRIMARY KEY(chat_id, user_id, panel_id)
+);
+CREATE TRIGGER IF NOT EXISTS expire_slot_panels AFTER DELETE ON bookings BEGIN
+  DELETE FROM slot_panel_claims WHERE booking_id = OLD.id;
+END;

@@ -23,6 +23,7 @@ beforeEach(() => {
         async first() { return statement.get(...args) || null; },
         async all() { return { results: statement.all(...args) }; },
         async run() {
+          if (/^SELECT/i.test(sql.trim())) return { results: statement.all(...args) };
           if (failWrite?.(sql)) throw new Error('Injected database write failure');
           const result = statement.run(...args);
           return { meta: { changes: result.changes, last_row_id: Number(result.lastInsertRowid) } };
@@ -416,7 +417,7 @@ it('swaps jobs with the board when a buried announcement cannot be deleted', asy
     ['editMessageText', 101],
     ['editMessageText', 150],
   ]);
-  expect(swap[3].text).toContain('Court schedule');
+  expect(swap[3].text).toContain('📌 <b>Courts</b>');
   expect(swap[4].text).toContain('left on Court');
   expect(pinnedRow()).toEqual({ board_message_id: 101, tab_message_id: 17 });
   expect(notice().message_id).toBe(150);

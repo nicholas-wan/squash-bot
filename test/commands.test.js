@@ -2,6 +2,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import worker, { handleUpdate } from '../src/index.js';
 import { clearAdminCache } from '../src/players.js';
 import { clearBotUsernameCache } from '../src/telegram.js';
+import { courtFixture } from './court-fixture.js';
+
+const courtDatabases = [];
+function realCourt(options) {
+  const fixture = courtFixture(options);
+  courtDatabases.push(fixture.sql);
+  return fixture;
+}
 
 function emptyDb() {
   return {
@@ -21,6 +29,7 @@ function emptyDb() {
 
 describe('Telegram commands', () => {
   afterEach(() => {
+    for (const sql of courtDatabases.splice(0)) sql.close();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     clearAdminCache();
@@ -57,6 +66,7 @@ describe('Telegram commands', () => {
   it('responds to /help addressed to the bot username', async () => {
     const requests = [];
     vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+      if (String(url).endsWith('/getMe')) return Response.json({ ok: true, result: { username: 'squash_book_bot' } });
       requests.push({ url: String(url), body: JSON.parse(init.body) });
       return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
         headers: { 'Content-Type': 'application/json' },
@@ -949,44 +959,21 @@ describe('Telegram commands', () => {
         headers: { 'Content-Type': 'application/json' },
       });
     }));
-    const booking = {
-      id: 3, chat_id: -123456789, court: '4', capacity: 3,
-      starts_at: Date.UTC(2027, 7, 19, 13, 0), ends_at: Date.UTC(2027, 7, 19, 14, 0),
-    };
-    const ran = [];
-    const db = { prepare(sql) { ran.push(sql); return { bind() { return {
-      async first() {
-        if (sql.includes('SELECT tz')) return { tz: 'Asia/Singapore' };
-        if (sql.includes('SELECT * FROM bookings WHERE id')) return booking;
-        if (sql.includes('board_message_id')) return { board_message_id: 55 };
-        return null;
-      },
-      async all() {
-        if (sql.includes('FROM ledger')) {
-          return { results: [{ slug: '@bo', name: '@bo', user_id: 42 }] };
-        }
-        if (sql.includes('FROM booking_players')) {
-          return { results: [
-            { id: 1, booking_id: 3, user_id: 7, slug: 'u7', name: 'Nick' },
-            // Seeded but never seen: the admin toast must not claim this person
-            // was notified when there is no numeric id to address.
-            { id: 2, booking_id: 3, user_id: null, slug: '@silent', name: '@silent' },
-          ] };
-        }
-        return { results: sql.includes('ends_at >') ? [booking] : [] };
-      },
-      async run() { return { meta: { changes: 1 } }; },
-    }; } }; } };
-    db.batch = async (statements) => Promise.all(statements.map((statement) => statement.run()));
+    const { DB: db, queries: ran, sql } = realCourt({ players: [
+      { id: 1, user_id: 7, slug: 'u7', name: 'Nick' },
+      // Seeded but never seen: there is no numeric id to notify.
+      { id: 2, user_id: null, slug: '@silent', name: '@silent' },
+    ], known: [{ slug: '@bo', name: '@bo', user_id: 42 }] });
     await handleUpdate({ BOT_TOKEN: 'test-token', ALLOWED_CHATS: '-123456789', DB: db }, {
       callback_query: {
-        id: 'callback-1', data: 'sb:addp:3:1:@bo',
+        id: 'callback-1', data: 'sb:addp:3:1:u42',
         from: { id: 9, username: 'admin' },
         message: { message_id: 55, chat: { id: -123456789 } },
       },
     });
     expect(ran.some((sql) => sql.startsWith('INSERT OR IGNORE INTO booking_players')))
       .toBe(true);
+    expect(sql.prepare('SELECT heads FROM booking_players WHERE user_id = 42').get().heads).toBe(1);
     const sent = requests.filter((request) => request.url.endsWith('/sendMessage'));
     // The seated player is confirmed as if they joined; the court hears who
     // was put on, worded as an admin action.
@@ -1068,46 +1055,17 @@ describe('Telegram commands', () => {
         headers: { 'Content-Type': 'application/json' },
       });
     }));
-    const booking = {
-      id: 3, chat_id: -123456789, court: '4', capacity: 3,
-      starts_at: Date.UTC(2027, 7, 19, 13, 0), ends_at: Date.UTC(2027, 7, 19, 14, 0),
-    };
-    // A live roster, so the notices read the court as it stands after the seat.
-    const players = [{ id: 1, booking_id: 3, user_id: 7, slug: 'u7', name: 'Nick', heads: 1 }];
-    const inserts = [];
-    const db = { prepare(sql) { return { bind(...args) { return {
-      async first() {
-        if (sql.includes('SELECT tz')) return { tz: 'Asia/Singapore' };
-        if (sql.includes('SELECT * FROM bookings WHERE id')) return booking;
-        if (sql.includes('board_message_id')) return { board_message_id: 55 };
-        return null;
-      },
-      async all() {
-        if (sql.includes('FROM ledger')) {
-          return { results: [{ slug: '@bo', name: '@bo', user_id: 42 }] };
-        }
-        if (sql.includes('FROM booking_players')) return { results: players };
-        return { results: sql.includes('ends_at >') ? [booking] : [] };
-      },
-      async run() {
-        if (sql.startsWith('INSERT OR IGNORE INTO booking_players')) {
-          inserts.push(args);
-          players.push({
-            id: 2, booking_id: 3, user_id: 42, slug: args[3], name: args[4], heads: args[6],
-          });
-        }
-        return { meta: { changes: 1 } };
-      },
-    }; } }; } };
-    db.batch = async (statements) => Promise.all(statements.map((statement) => statement.run()));
+    const { DB: db, sql } = realCourt({ players: [
+      { id: 1, user_id: 7, slug: 'u7', name: 'Nick' },
+    ], known: [{ slug: '@bo', name: '@bo', user_id: 42 }] });
     await handleUpdate({ BOT_TOKEN: 'test-token', ALLOWED_CHATS: '-123456789', DB: db }, {
       callback_query: {
-        id: 'callback-1', data: 'sb:addp:3:2:@bo',
+        id: 'callback-1', data: 'sb:addp:3:2:u42',
         from: { id: 9, username: 'admin' },
         message: { message_id: 55, chat: { id: -123456789 } },
       },
     });
-    expect(inserts[0][6]).toBe(2);
+    expect(sql.prepare('SELECT heads FROM booking_players WHERE user_id = 42').get().heads).toBe(2);
     const sent = requests.filter((request) => request.url.endsWith('/sendMessage'));
     // The rest of the court hears that a friend came with him, and reads the
     // court as full: one name short, but no slots left.
@@ -1179,38 +1137,15 @@ describe('Telegram commands', () => {
         headers: { 'Content-Type': 'application/json' },
       });
     }));
-    const booking = {
-      id: 3, chat_id: -123456789, court: '4', capacity: 3,
-      starts_at: Date.UTC(2027, 7, 19, 13, 0), ends_at: Date.UTC(2027, 7, 19, 14, 0),
-    };
-    const jarhead = {
-      id: 8, booking_id: 3, user_id: 42, slug: '@jarhead', name: '@jarhead', heads: 1,
-    };
-    const ran = [];
-    const db = { prepare(sql) { ran.push(sql); return { bind() { return {
-      async first() {
-        if (sql.includes('SELECT tz')) return { tz: 'Asia/Singapore' };
-        if (sql.includes('FROM booking_players WHERE id')) return jarhead;
-        if (sql.includes('SELECT * FROM bookings WHERE id')) return booking;
-        if (sql.includes('board_message_id')) return { board_message_id: 55 };
-        return null;
-      },
-      async all() {
-        if (sql.includes('FROM booking_players')) {
-          return { results: [jarhead, { id: 1, booking_id: 3, user_id: 7, slug: 'u7', name: 'Nick' }] };
-        }
-        return { results: sql.includes('ends_at >') ? [booking] : [] };
-      },
-      async run() {
-        return { meta: { changes: sql.includes('SET heads = 2') ? updateChanges : 1 } };
-      },
-    }; } }; } };
-    db.batch = async (statements) => Promise.all(statements.map((statement) => statement.run()));
-    return { requests, ran, db };
+    const { DB: db, queries: ran, sql } = realCourt({ capacity: updateChanges ? 3 : 2, players: [
+      { id: 8, user_id: 42, slug: '@jarhead', name: '@jarhead' },
+      { id: 1, user_id: 7, slug: 'u7', name: 'Nick' },
+    ] });
+    return { requests, ran, db, sql };
   }
 
   it('lets an admin flip a +1 onto somebody already seated', async () => {
-    const { requests, ran, db } = plusOneRun(1);
+    const { requests, ran, db, sql } = plusOneRun(1);
     await handleUpdate({ BOT_TOKEN: 'test-token', ALLOWED_CHATS: '-123456789', DB: db }, {
       callback_query: {
         id: 'callback-1', data: 'sb:plus:3:8',
@@ -1219,6 +1154,7 @@ describe('Telegram commands', () => {
       },
     });
     expect(ran.some((sql) => sql.includes('SET heads = 2'))).toBe(true);
+    expect(sql.prepare('SELECT heads FROM booking_players WHERE id = 8').get().heads).toBe(2);
     const sent = requests.filter((request) => request.url.endsWith('/sendMessage'));
     expect(sent.find((request) => request.body.ephemeral_message_parameters?.receiver_user_id === 42).body.text)
       .toContain('Your +1 is on');
@@ -1529,10 +1465,10 @@ describe('Telegram commands', () => {
       request.body.commands.map((command) => command.command),
     ]));
     expect(byScope.get('default'))
-      .toEqual(['book', 'courts', 'tab', 'help', 'cancel', 'debt']);
-    expect(byScope.get('all_group_chats')).toEqual(['book', 'courts', 'tab', 'help']);
+      .toEqual(['book', 'screenshots', 'courts', 'tab', 'help', 'cancel', 'debt']);
+    expect(byScope.get('all_group_chats')).toEqual(['book', 'screenshots', 'courts', 'tab', 'help']);
     expect(byScope.get('all_chat_administrators'))
-      .toEqual(['book', 'courts', 'tab', 'help', 'cancel', 'debt']);
+      .toEqual(['book', 'screenshots', 'courts', 'tab', 'help', 'cancel', 'debt']);
     // An ephemeral command has no public copy the bot may delete, so it sat in
     // the sender's chat for good. Registered plainly, it is cleared. /debt alone
     // stays ephemeral: it names a player, an amount and a reason.
@@ -1904,7 +1840,7 @@ describe('Telegram commands', () => {
       expect(actorNotice.body.ephemeral_message_parameters.callback_query_id).toBe('callback-1');
     });
 
-    it('reports a failed in-place picker refresh without losing the join confirmation', async () => {
+    it('sends a receipt if the in-place confirmation fails', async () => {
       const requests = [];
       vi.spyOn(console, 'log').mockImplementation(() => {});
       vi.stubGlobal('fetch', vi.fn(async (url, init) => {
@@ -1921,28 +1857,7 @@ describe('Telegram commands', () => {
           headers: { 'Content-Type': 'application/json' },
         });
       }));
-      const db = {
-        prepare(sql) {
-          return { bind() { return {
-            async first() {
-              if (sql.includes('SELECT tz')) return { tz: 'Asia/Singapore' };
-              if (sql.includes('SELECT * FROM bookings WHERE id')) return booking;
-              if (sql.includes('board_message_id')) return { board_message_id: 55 };
-              return null;
-            },
-            async all() {
-              if (sql.includes('FROM booking_players')) return { results: [] };
-              return { results: sql.includes('ends_at >') ? [booking] : [] };
-            },
-            async run() { return { meta: { changes: 1 } }; },
-          }; } };
-        },
-        async batch(statements) {
-          return Promise.all(statements.map(async (statement) => ({
-            ...await statement.all(), ...await statement.run(),
-          })));
-        },
-      };
+      const { DB: db, sql } = realCourt();
       await handleUpdate({
         BOT_TOKEN: 'test-token', ALLOWED_CHATS: '-123456789', OWNER_USER_ID: '11', DB: db,
       }, {
@@ -1956,7 +1871,16 @@ describe('Telegram commands', () => {
       });
       const answers = requests.filter((request) => request.url.endsWith('/answerCallbackQuery'));
       expect(answers[0].body.text).toContain('You are in');
-      expect(answers[1].body.text).toContain('Something went wrong');
+      expect(answers).toHaveLength(1);
+      const receipt = requests.find((request) => request.url.endsWith('/sendMessage')
+        && request.body.text.includes('You are on'));
+      expect(receipt.body.text).toContain('You are on');
+      const undo = receipt.body.reply_markup.inline_keyboard.flat()
+        .find((button) => button.text.includes('Undo'));
+      expect(undo.callback_data).toMatch(/^sb:undo:[a-f0-9]{24}$/);
+      expect(sql.prepare('SELECT heads FROM booking_players WHERE user_id = 11').get().heads).toBe(1);
+      expect(sql.prepare("SELECT state, outcome FROM private_notice_retries WHERE user_id = 11").get())
+        .toEqual({ state: 'done', outcome: 'private' });
       expect(requests.some((request) => request.url.endsWith('/editEphemeralMessageText')))
         .toBe(true);
     });
@@ -2165,6 +2089,15 @@ describe('Telegram commands', () => {
         { waitUntil: (task) => tasks.push(task) });
       await Promise.all(tasks);
       expect(db.ran.some((sql) => sql.includes('INSERT INTO heartbeat'))).toBe(false);
+    });
+
+    it('does not report missing routes or writes as successful health checks', async () => {
+      const env = { DB: heartbeatDb(Date.now()) };
+      for (const method of ['GET', 'POST']) {
+        expect((await worker.fetch(new Request('https://worker.example/missing', { method }), env)).status).toBe(404);
+      }
+      expect((await worker.fetch(new Request('https://worker.example/', { method: 'POST' }), env)).status).toBe(405);
+      expect((await worker.fetch(new Request('https://worker.example/', { method: 'HEAD' }), env)).status).toBe(200);
     });
 
     it('answers 200 at the root while the beat is fresh', async () => {

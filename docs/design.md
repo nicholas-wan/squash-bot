@@ -71,28 +71,30 @@ hours of sending: if it refuses an older message, the bot rewrites it to say no
 courts are available and removes its Join button instead.
 
 ```text
-in 5 days · Mon 17 Aug
-9pm · Court 4 · 1 slot · 2/3
+📌 Courts
+
+Today · 9pm · C4 · 2 slots
+Tomorrow · 7–8:30pm · C2 · full
 ```
 
-Two short lines and a gap, because a phone wraps much past thirty characters and
-a wrapped court number reads as a wall. Every active court is listed, booked-out
-ones included and marked `full`: the board answers "what is booked", and a court
-missing from it would read as a court nobody took. An open court carries its
-head count too — `1 slot · 2/3` is one seat free, two of three taken. An open
-court's roster is not on the board — with `DEFAULT_PLAYERS` seating the same
-people every time it was the same handles on every row, and one shared pinned
-message cannot answer "am I on this?" per person anyway. Two exceptions. A
-full court: nobody can join it, so the board names who took it on a line
-underneath. And the nearest court — every court sharing the earliest start —
-because that is the one people are deciding about tonight, and "who is on it"
-is the question they open the board to ask. For any other open court, who is
-playing is named on the court's own panel behind ⚙️ Manage, which is private.
-A court booked by somebody other than the organiser carries `📝 Booked by`
-and their name underneath; the organiser books most courts, and naming them
-on every row would bury the one row that is news. A court that has started
-reads `playing now` instead of its slots, since its roster is locked: the
-sweep the scheduler runs at each start redraws the board for it.
+One line a court, kept to about thirty characters, because a phone wraps much
+past that and a wrapped line reads as a wall. Every active court is listed,
+booked-out ones included and marked `full`: the board answers "what is booked",
+and a court missing from it would read as a court nobody took. The open slot
+count is the part in bold, so the courts with room stand out. A full court
+stays plain: it used to be struck through, which read as cancelled. Nobody is
+named on the board. With `DEFAULT_PLAYERS` seating the same people every time
+it was the same handles on every row, and one shared pinned message cannot
+answer "am I on this?" per person anyway; who is playing is on the next
+available court's message and, privately, in the Mini App. Who booked a court
+is not on the board either. It used to sit on a second line under the court;
+the Mini App's court list names the booker instead, and only when it was not
+the organiser, who books most courts, so naming them on every row would bury
+the one row that is news. The heading is short because Telegram's pinned bar
+shows a pinned message as one cut-off line, and every character of title is
+one less of the next court. A court that has started reads `playing now`
+instead of its slots, since its roster is locked: the sweep the scheduler runs
+at each start redraws the board for it.
 
 The board carries a single **🙋 Join** button. A keyboard belongs to the message,
 so anything drawn on the pinned board reads the same to everyone — which is why
@@ -126,7 +128,15 @@ moment it starts, so nobody can play the hour and then drop off the roster to
 dodge their share. Taking a slot or giving one up tells the court privately: whoever
 tapped gets a confirmation, everyone else on the court gets word of it, both
 naming the roster as it stands after the tap — so a freed slot is news rather
-than something noticed later on the board. A cancelled or moved booking is
+than something noticed later on the board. Join and Leave confirmations carry
+Undo, backed by an actor-bound, single-use receipt saved in the same database
+transaction as the move. It restores the original seats, including a +1;
+repeated or stale taps cannot change a newer seat. Restoring seats still checks
+capacity and the court's start time. In a
+private chat panel the confirmation replaces the tapped panel; a failed edit
+falls back to sending the receipt. Mini App actions send the private receipt
+too and leave a confirmation with Undo above the court list, beyond the brief
+toast. A cancelled or moved booking is
 announced to its roster the same private way — a reminder may already be in
 hand, and silence there is how no-shows happen. Whoever that private notice
 does not reach finds out from the pinned board: until 26 Nov 2026 they were
@@ -188,7 +198,9 @@ everyone still on it owes. The divisor counts heads rather than names: a player
 an admin seated with a friend holds two of the court's slots and pays both
 shares in one charge, the friend having nobody to bill but them.
 
-A second pinned message lists who owes the organiser. Group admins clear a
+A second pinned message lists who owes the organiser, one line a person with
+the amount first: amounts are all about the same width and names are not, so
+the figures fall into a column. Group admins clear a
 balance from it, which appends a payment to the ledger rather than erasing
 anything. It unpins itself once everyone is settled — `/tab` then answers with
 your own private breakdown instead, so history stays readable between rounds.
@@ -281,12 +293,18 @@ tags notify each player even with the group muted, so these are not sent
 silently. Each booking keeps its latest reminder's message id
 (`bookings.reminder_message_id`), and the next reminder deletes that message,
 so the 2-hour reminder replaces the day's one; the last is deleted when the
-court ends. That delete is best effort: if it fails, the new reminder still
-counts as sent and is never resent, and the old one goes at court end. Day
+court ends. The old message is marked due for deletion before contacting
+Telegram, so a temporary failure is retried on the next maintenance pass.
+The new reminder counts as sent and is never resent. Day
 reminders run before 2-hour ones in each tick, so a tick that finds both due
 leaves the 2-hour one up. A reminder in the group follows the roster: when somebody joins, leaves,
 brings a +1 or is taken off after it went out, it is edited to show the court
-as it now stands rather than a second one being sent. An edit notifies
+as it now stands rather than a second one being sent. Database roster triggers
+record pending reminder revisions, so interrupted updates and temporary edit
+failures are retried by maintenance. An empty roster has no player tags and
+keeps its reminder linked for later joins. Sending consumes the court's own
+reminder flag too, so the last player leaving cannot resend that reminder.
+An edit notifies
 nobody, so a late joiner is not tagged afresh; their join confirmation has
 already told them. A moved court's old reminder stops following the roster,
 since it names the old time. Reminders sent before 3 Dec 2026 were never
@@ -301,8 +319,9 @@ line.
 Until 22 Nov 2026 reminders were private, one per player. Telegram can accept
 an ephemeral send — id returned, success reported — and still drop it for an
 offline recipient, which is documented Bot API behaviour and was confirmed
-live. A tap's `callback_query_id` grants reliable delivery, which is why every
-panel and receipt arrives; a cron reminder has no tap to ride on, so it only
+live. A tap's `callback_query_id` associates the private reply with the user's
+interaction; the Mini App also keeps its confirmation on screen. API acceptance
+alone does not prove a phone displayed it. A cron reminder has no tap to ride on, so it only
 reliably reached players who were online when it fired, and a player missed a
 court's reminders that way. Ordinary DMs would fix it too, but need each player
 to Start the bot once, and were declined to keep the bot group-only. A private

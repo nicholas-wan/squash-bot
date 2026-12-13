@@ -25,9 +25,31 @@ the bot's behaviour is in [design.md](design.md).
 | `TAB_NOTICE_MIN` | Optional. Balance in dollars from which the monthly tab notice is queued (default 20) |
 | `TAB_NOTICE_FALLBACK_DAY` | Optional. Day of the month from which a notice nobody has collected by posting is sent blind (default 7; 0 turns the blind send off) |
 | `DEFAULT_TIMEZONE` | Defaults to `Asia/Singapore` |
-| `MINI_APP_URL` | Optional. The Mini App's direct link from BotFather (`/newapp`), e.g. `https://t.me/<bot>/manage`. When set, the pinned board gets a ⚙️ Manage button that opens the app over the chat. Register the app with the URL `https://<your-worker>/app/` |
+| `MINI_APP_URL` | Optional. The Mini App's direct link from BotFather (`/newapp`), e.g. `https://t.me/<bot>/manage`. When set, the pinned board gets a 🎾 Courts button that opens the app over the chat. Register the app with the URL `https://<your-worker>/app/` |
 
-The D1 database is bound as `DB`. Secrets: `BOT_TOKEN`, `WEBHOOK_SECRET`
+The D1 database is bound as `DB`. `REMINDER_RECOVERY` is the recovery queue
+binding: it retains known failed work independently of database availability.
+The D1 database is bound as `DB`. The Cloudflare Workers AI binding `AI`
+enables ActiveSG screenshot recognition. Setting `OWNER_USER_ID` also enables
+automatic processing of that account’s photos and image files in allowed
+groups, even without a caption. The bot requests deletion before recognition,
+so ordinary photos are removed too. Give it Delete Messages permission.
+Other members use `/book`. Only JPEG and PNG data up to 5 MB can be read.
+The Mini App verifies screenshot access for the booker and admins in
+the original group. Without a configured app, the bot uses ephemeral
+photos. Migration 028 and Photon WASM support 4 megapixel inputs and
+800 KB crops. Maintenance removes expired crops and requests deletion
+of private copies. Migration 029 tracks pending review expiry with or
+without a cropped image. Apply it before deploying the review flow.
+
+Workers AI runs three Moondream queries on the upload. For supported
+layouts two additional Qwen vision queries independently read the
+Where/When/court area and the payment line. Each receives only its
+own strip. If either independent check fails, a valid primary reading
+requires private confirmation. Invalid primary data or an unverified
+status stops import. No step contacts ActiveSG to verify a reservation.
+
+Secrets: `BOT_TOKEN`, `WEBHOOK_SECRET`
 (letters, numbers, `_`, `-` only), and `ADMIN_SECRET`. Promoting the bot can
 convert a basic group to a supergroup, which changes its id — `npx wrangler tail`
 logs the id of any chat the bot ignores.
@@ -45,6 +67,8 @@ npm install
 Copy-Item wrangler.example.toml wrangler.toml
 npx wrangler login
 npx wrangler d1 create squashbot-eu --location weur
+npx wrangler queues create squashbot-reminder-recovery
+npx wrangler queues create squashbot-reminder-recovery-dlq
 ```
 
 The location hint matters: Telegram delivers webhooks from Amsterdam, so the
@@ -79,7 +103,8 @@ curl.exe -X POST -H "Authorization: Bearer YOUR_ADMIN_SECRET" `
   https://YOUR-WORKER.workers.dev/profile-photo
 ```
 
-`POST /refresh` rebuilds the board and tab in every allowed chat.
+`POST /refresh` rebuilds the board and tab and reconciles tracked reminders
+with the current roster in every allowed chat.
 
 The every-minute cron first reads one persisted next-due timestamp. Idle ticks
 skip the maintenance sweep and draft cleanup, while still updating the health
@@ -91,6 +116,13 @@ when bookings, rosters or other scheduled work change, so edits cannot leave a
 stale wake-up time. Changes during a sweep get a follow-up pass the next minute;
 failures also retry then. Interactive Join and booking actions still update
 their messages immediately. This reduces database work, not cron invocations.
+
+Known failed Join/Leave notices remain in a private outbox for maintenance to
+retry. Reminder claim recovery also uses the queue, so a database outage cannot
+discard a known failed send after its immediate retries. Recovery jobs are
+bound to their original claim token and schedule generation; an old or repeated
+job cannot release a newer successful send. The consumer retries failures and
+retains exhausted work in `squashbot-reminder-recovery-dlq` for inspection.
 
 The first answer to every button tap rides back on the webhook's own HTTP
 response (Bot API, "Making requests when getting updates") instead of a
@@ -148,7 +180,8 @@ prompt before Back or Close, with Telegram closing confirmation on 6.2+.
 The booking form opens the sheet to full height, and moving its start time
 carries the finish with it, keeping the length and stopping at 10pm. Its court
 box takes a number, a letter or a name, read the way the chat's typed court
-is, so a court saved in chat as a name can still be edited here. A request
+is, so a court saved in chat as a name can still be edited here; Courts 1–5
+are also one tap each under the box, as in the chat's picker. A request
 that has not answered in fifteen seconds is given up with a toast, and the
 screen is asked again in case a write landed; an error page with no message
 of ours still says something went wrong.
@@ -184,13 +217,31 @@ npm run db:migrate:020
 npm run db:migrate:021
 npm run db:migrate:022
 npm run db:migrate:023
+npm run db:migrate:024
+npm run db:migrate:025
+npm run db:migrate:026
+npm run db:migrate:027
+npm run db:migrate:028
+npm run db:migrate:029
 npm run db:verify
 ```
 
-Run them in that order. Everything the migrations used to create now lives in
+For existing installations, inspect the live schema first and run only missing
+migrations. The screenshot deployment already included 027–029 before the
+reminder upgrade. Do not repeat an ALTER TABLE for an existing column.
+Migration 027 adds the Telegram screenshot reference
+and upload chat to each booking. Migration 028 adds the crop table and cleanup
+triggers. Legacy Telegram file IDs do not count as saved crops. Everything the migrations used to create now lives in
 `schema.sql`, leaving 002, 003, 005, 006, 016 (free courts), 022 (each
 court's latest reminder, `bookings.reminder_message_id`) and 023 (reminder
-edits) as `ALTER TABLE` alone, 004 as a
+edits) as `ALTER TABLE` alone. Migration 024 adds reminder tracking, edit leases,
+retry state, schedule generations and a unique booking creation token.
+Migration 025 creates single-use Undo receipts, transaction proofs for lost
+Join, Leave and Undo responses, and their invalidation triggers.
+Migration 026 creates the private roster-notice outbox.
+Apply these before deploying the updated worker. Existing deployments also need
+the two recovery queues above and the matching producer/consumer configuration.
+Migration 004 remains a
 no-op, and 007–013, 015 and 017 (pending `/debt` drafts) as idempotent
 table/index/trigger migrations. 018 replaces the alias-claim trigger, which
 `schema.sql` cannot do on a live database because its triggers are

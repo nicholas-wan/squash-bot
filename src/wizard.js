@@ -15,6 +15,7 @@ import {
 } from './telegram.js';
 
 const DRAFT_LIFETIME_MS = 24 * 60 * 60 * 1000;
+const REVIEW_LIFETIME_MS = 30 * 60 * 1000;
 const BOOKER_ADMIN = 'Only group admins can change who booked a court.';
 const MAX_TYPED_BOOKER = 40;
 
@@ -135,6 +136,14 @@ function wizardView(id, payload, now, tz) {
     `Court: ${payload.court ? `<b>Court ${escapeHtml(payload.court)}</b>` : '❓ Need your input'}`,
     `Time: ${payload.start ? `<b>${escapeHtml(timeLabel(payload))}</b>` : '❓ Need your input'}`,
   ];
+  if (payload.receiptReview) {
+    if (payload.receiptReview.hasPhoto) lines.push('Changing the date, time or court removes the screenshot.');
+    if (payload.receiptReview.replaced) lines.push('An earlier unfinished form was replaced.');
+    lines.unshift('⚠️ <b>No booking added.</b> ' + escapeHtml(payload.receiptReview.reason),
+      'Check the venue, date, time and court in ActiveSG before confirming. ' +
+      'This only updates SquashBot. This form expires in 30 minutes or at court start, whichever comes first.',
+      payload.receiptReview.hasPhoto ? '' : 'No screenshot could be saved.');
+  }
   if (payload.booker) {
     lines.push(`Booked by: <b>${escapeHtml(payload.booker.name)}</b>${
       payload.booker.typed ? ' (not seated)' : ''}`);
@@ -203,7 +212,7 @@ function wizardView(id, payload, now, tz) {
       [{ text: '🕐 Change time', callback_data: `bw:${id}:x:t` }],
     ];
     // Attribution and the free flag. Same Admin: label as every gated button.
-    if (!editing) {
+    if (!editing && !payload.receiptReview) {
       const setting = [
         payload.booker && `booked by ${payload.booker.name}`,
         payload.free && (payload.booker ? '🆓 free' : '🆓 free court'),
@@ -247,7 +256,7 @@ const okForSource = (messageId) => ({ inline_keyboard: [[{
 }]] });
 
 async function startWizard(env, msg, text, payload, callbackQueryId, bookingId = null,
-  sourceMessageId = null) {
+  sourceMessageId = null, reviewPhoto = null) {
   const now = Date.now();
   const tz = await getTimezone(env, msg.chat.id);
   // A replaced draft used to leave its form behind: the row went, the message
@@ -257,6 +266,7 @@ async function startWizard(env, msg, text, payload, callbackQueryId, bookingId =
     `SELECT wizard_message_id, wizard_ephemeral, source_message_id FROM booking_drafts
      WHERE chat_id = ? AND user_id = ?`
   ).bind(msg.chat.id, msg.from.id).first();
+  if (payload.receiptReview && stale) payload.receiptReview.replaced = true;
   const clearDraft = env.DB.prepare(
     'DELETE FROM booking_drafts WHERE chat_id = ? AND user_id = ?'
   ).bind(msg.chat.id, msg.from.id);
@@ -279,6 +289,12 @@ async function startWizard(env, msg, text, payload, callbackQueryId, bookingId =
     inserted = await insertDraft.run();
   }
   const id = inserted.meta.last_row_id;
+  if (payload.receiptReview) {
+    await env.DB.prepare(
+      `INSERT INTO receipt_review_crops(draft_id, jpeg, expires_at)
+       SELECT id, ?, ? FROM booking_drafts WHERE id = ?`
+    ).bind(reviewPhoto, payload.receiptReview.expiresAt, id).run();
+  }
   // Best-effort: a form Telegram cannot delete is the state before this fix.
   if (stale && stale.wizard_message_id) {
     if (stale.wizard_ephemeral) {
@@ -328,7 +344,7 @@ async function startWizard(env, msg, text, payload, callbackQueryId, bookingId =
     `INSERT INTO sent_messages
       (chat_id, receiver_user_id, message_id, is_ephemeral, delete_after, created_at)
      VALUES (?, ?, ?, ?, ?, ?)`
-  ).bind(msg.chat.id, receiver, id, ephemeral ? 1 : 0, now + DRAFT_LIFETIME_MS, now);
+  ).bind(msg.chat.id, receiver, id, ephemeral ? 1 : 0, payload.receiptReview?.expiresAt ?? now + DRAFT_LIFETIME_MS, now);
   const sweeps = [sweep(messageId, ephemeralId, ephemeralId ? msg.from.id : null)];
   // The typed booking, kept until Confirm (dismissKeptSource).
   if (sourceMessageId) sweeps.push(sweep(sourceMessageId, false, msg.from.id));
@@ -396,6 +412,22 @@ export async function beginBooking(env, msg, text, {
   return startWizard(env, msg, text, payload, callbackQueryId, null, sourceMessageId);
 }
 
+export async function reviewReceipt(env, msg, booking, companions, reason, jpeg) {
+  const tz = await getTimezone(env, msg.chat.id);
+  const start = localParts(booking.startsAt, tz);
+  const end = localParts(booking.endsAt, tz);
+  const expiresAt = Math.min(booking.startsAt, Date.now() + REVIEW_LIFETIME_MS);
+  const payload = {
+    operation: 'add', bookingId: null, sourceText: 'ActiveSG screenshot (manual review)',
+    date: { y: start.y, mo: start.mo, d: start.d }, court: booking.court,
+    start: { h: start.h, mi: start.mi }, end: { h: end.h, mi: end.mi },
+    dateChoices: [], courtChoices: [], timeChoices: [], issues: [], conflicts: [], companions,
+    receiptReview: { reason, expiresAt, hasPhoto: Boolean(jpeg),
+      court: booking.court, startsAt: booking.startsAt, endsAt: booking.endsAt },
+  };
+  return startWizard(env, msg, payload.sourceText, payload, null, null, null, jpeg);
+}
+
 export async function beginEditBooking(env, callback, bookingId, field) {
   const chatId = callback.message.chat.id;
   const booking = await openBooking(env, chatId, bookingId);
@@ -461,6 +493,12 @@ async function requestTypedField(env, row, field, callbackId) {
   await answerCallback(env, callbackId, delivered ? '' : 'Could not open the input box.', !delivered);
 }
 
+async function expireReview(env, row, payload) {
+  if (!payload.receiptReview || payload.receiptReview.expiresAt > Date.now()) return false;
+  await env.DB.prepare('DELETE FROM booking_drafts WHERE id = ?').bind(row.id).run();
+  return true;
+}
+
 export async function handleBookingCallback(env, callback) {
   const match = String(callback.data || '')
     .match(/^bw:(\d+):([dctuynxob])(?::([dctbfk]|me|\d+))?$/);
@@ -481,6 +519,14 @@ export async function handleBookingCallback(env, callback) {
   }
 
   const payload = JSON.parse(row.payload);
+  if (await expireReview(env, row, payload)) {
+    await answerCallback(env, callback.id, 'Review expired. Resend the ActiveSG screenshot.', true);
+    return true;
+  }
+  if (payload.receiptReview && (action === 'o' || action === 'b' || (action === 'x' && value === 'b'))) {
+    await answerCallback(env, callback.id, 'This action is unavailable for screenshot reviews.', true);
+    return true;
+  }
   if (action === 'n') {
     await env.DB.prepare('DELETE FROM booking_drafts WHERE id = ? AND user_id = ?')
       .bind(id, callback.from.id).run();
@@ -626,6 +672,17 @@ export async function handleBookingCallback(env, callback) {
           { allowConflict: action === 'o', expected: payload.expected || null, defer: later.defer }
         );
       } else {
+        const review = payload.receiptReview;
+        const crop = review?.hasPhoto ? await env.DB.prepare(
+          'SELECT jpeg FROM receipt_review_crops WHERE draft_id = ? AND expires_at > ?'
+        ).bind(id, Date.now()).first() : null;
+        if (review?.hasPhoto && !crop?.jpeg) {
+          await env.DB.prepare('DELETE FROM booking_drafts WHERE id = ?').bind(id).run();
+          await answerCallback(env, callback.id, 'Review expired. Resend the screenshot.', true);
+          return true;
+        }
+        const keepPhoto = crop && !payload.booker && review.court === booking.court
+          && review.startsAt === booking.startsAt && review.endsAt === booking.endsAt;
         saved = await addBooking(
           env, chatId, booking, callback.from, payload.sourceText || null,
           // Telegram needs the tap to deliver a private message to someone it
@@ -635,12 +692,19 @@ export async function handleBookingCallback(env, callback) {
             bookedFor: payload.booker || null,
             free: Boolean(payload.free),
             companions: payload.companions,
+            screenshot: keepPhoto ? new Uint8Array(crop.jpeg) : null,
+            screenshotNote: crop && !keepPhoto ? 'Changed details. The original screenshot was left out.' : '',
             defer: later.defer,
           }
         );
       }
     } catch (error) {
       if (error instanceof BookingConflictError) {
+        if (payload.receiptReview) {
+          await env.DB.prepare('UPDATE booking_drafts SET pending_field = NULL WHERE id = ?').bind(id).run();
+          await answerCallback(env, callback.id, 'That court and time already overlap a booking. Check the schedule.', true);
+          return true;
+        }
         payload.conflicts = error.conflicts;
         payload.issues = [];
         await saveAndRender(env, row, payload);
@@ -752,6 +816,10 @@ export async function handleBookingReply(env, msg) {
   if (!row || !row.pending_field) return false;
 
   const payload = JSON.parse(row.payload);
+  if (await expireReview(env, row, payload)) {
+    await clearReplyPrompt(env, row, msg, replyId);
+    return true;
+  }
   if (row.pending_field === 'booker') return applyTypedBooker(env, row, payload, msg, replyId);
   const tz = await getTimezone(env, msg.chat.id);
   const parsed = parseField(row.pending_field, msg.text, Date.now(), tz);
@@ -791,6 +859,10 @@ export async function handleBookingReply(env, msg) {
 }
 
 export async function pruneBookingDrafts(env, now = Date.now()) {
+  await env.DB.prepare(
+    `DELETE FROM booking_drafts WHERE id IN
+     (SELECT draft_id FROM receipt_review_crops WHERE expires_at <= ?)`
+  ).bind(now).run();
   await env.DB.prepare('DELETE FROM booking_drafts WHERE created_at < ?')
     .bind(now - DRAFT_LIFETIME_MS).run();
 }

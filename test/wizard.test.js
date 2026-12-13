@@ -78,14 +78,14 @@ function draftDb(state) {
           if (sql.startsWith('INSERT INTO bookings')) {
             // The conflict guard rides inside the insert; the allow flag is the
             // bound value the guard reads.
-            if (state.conflict && args[14] !== 1) return { meta: { changes: 0 } };
+            if (state.conflict && args.at(-5) !== 1) return { meta: { changes: 0 } };
             state.inserted = true;
             state.insertArgs = args;
             return { meta: { changes: 1, last_row_id: 9 } };
           }
-          if (sql.startsWith('INSERT OR IGNORE INTO booking_players')) {
-            (state.seated = state.seated || []).push(args[3]);
-            (state.roster = state.roster || []).push({ slug: args[3], heads: args[6] });
+          if (sql.startsWith('INSERT INTO booking_players') && state.inserted) {
+            (state.seated = state.seated || []).push(args[2]);
+            (state.roster = state.roster || []).push({ slug: args[2], heads: args[5] });
             return { meta: { changes: 1 } };
           }
           return { meta: { changes: 1 } };

@@ -363,17 +363,18 @@ export function tabHtml(env, balances) {
   const credit = balances.filter((entry) => entry.balance < 0);
   if (!owing.length && !credit.length) return null;
 
-  // Laid out like the court schedule pinned beside it: a heading, then one
-  // short line per person, the amount owed in bold where the schedule bolds
-  // the court. Credit sits after the debts on lines that say so, rather than
-  // under a heading of its own.
-  const lines = [`💰 <b>Squash tab</b> · owed to ${escapeHtml(ownerName(env))}`, ''];
+  // Laid out like the court schedule pinned beside it: a short heading, then
+  // one short line per person. The amount leads, in bold: amounts are all
+  // about the same width and names are not, so the figures fall into a column
+  // the eye can run down. Credit sits after the debts on lines that say so,
+  // rather than under a heading of its own.
+  const lines = [`💰 <b>Tab</b> · owed to ${escapeHtml(ownerName(env))}`, ''];
   if (!owing.length) lines.push('Nobody owes anything.');
   for (const entry of owing) {
-    lines.push(`${escapeHtml(entry.name)} · <b>${formatMoney(entry.balance)}</b>`);
+    lines.push(`<b>${formatMoney(entry.balance)}</b> · ${escapeHtml(entry.name)}`);
   }
   for (const entry of credit) {
-    lines.push(`${escapeHtml(entry.name)} · ${formatMoney(-entry.balance)} in credit`);
+    lines.push(`${formatMoney(-entry.balance)} in credit · ${escapeHtml(entry.name)}`);
   }
   return lines.join('\n');
 }

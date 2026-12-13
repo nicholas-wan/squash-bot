@@ -1,0 +1,51 @@
+import { expect, it } from 'vitest';
+import { PhotonImage } from '@cf-wasm/photon';
+import { cropReceipt } from '../src/receipt-crop.js';
+import { sampleImage } from './receipt-fixture.js';
+
+it('does not expose transparent PNG pixels when converted to opaque JPEG', () => {
+  const original = PhotonImage.new_from_byteslice(sampleImage(1, true));
+  const pixels = original.get_raw_pixels();
+  original.free();
+  for (let y = 110; y < 135; y++) pixels.fill(0, (y * 370 + 190) * 4, (y * 370 + 250) * 4);
+  const png = new PhotonImage(pixels, 370, 400);
+  const jpeg = PhotonImage.new_from_byteslice(cropReceipt(png.get_bytes()));
+  try {
+    expect(jpeg.get_raw_pixels()[(70 * jpeg.get_width() + 200) * 4]).toBeGreaterThan(245);
+  } finally { jpeg.free(); png.free(); }
+});
+
+it('refuses a tall unrelated image in place of an address row', () => {
+  const original = PhotonImage.new_from_byteslice(sampleImage(1, true));
+  const pixels = original.get_raw_pixels();
+  original.free();
+  for (let y = 168; y < 205; y++) pixels.fill(0, (y * 370 + 85) * 4, (y * 370 + 250) * 4);
+  for (let p = 3; p < pixels.length; p += 4) pixels[p] = 255;
+  const png = new PhotonImage(pixels, 370, 400);
+  try { expect(cropReceipt(png.get_bytes())).toBeNull(); } finally { png.free(); }
+});
+
+it.each([true, false])('joins name and receipt without the two private rows (PNG %s)', png => {
+  const image = PhotonImage.new_from_byteslice(cropReceipt(sampleImage(1, png, true)));
+  try {
+    const data = image.get_raw_pixels();
+    const ink = (x, y) => data[(y * image.get_width() + x) * 4] < 128;
+    expect(image.get_height()).toBe(532);
+    expect(ink(100, 255)).toBe(true); // Who
+    expect(ink(100, 285)).toBe(false); // gap
+    expect(ink(100, 298)).toBe(true); // payment heading
+    expect(ink(280, 438)).toBe(true); // total
+    expect(ink(280, 475)).toBe(true); // reference
+    expect(ink(280, 496)).toBe(true); // date
+    expect(ink(100, 515)).toBe(true); // issuer
+  } finally { image.free(); }
+});
+
+it.each([false, true])('keeps the name and crops before the private line (PNG %s)', png => {
+  const image = PhotonImage.new_from_byteslice(cropReceipt(sampleImage(2, png)));
+  try {
+    expect(image.get_height()).toBeGreaterThan(520);
+    expect(image.get_height()).toBeLessThan(560);
+    expect(image.get_width()).toBeLessThan(740);
+  } finally { image.free(); }
+});

@@ -15,7 +15,7 @@ window.earlyFetch = (() => {
     const initData = new URLSearchParams(location.hash.slice(1)).get('tgWebAppData');
     if (!initData) return null;
     const startParam = new URLSearchParams(initData).get('start_param') || '';
-    const path = /_tab$/.test(startParam) || new URLSearchParams(location.search).has('tab')
+    const path = /_screenshots(?:_\d+)?$/.test(startParam) ? 'screenshots' : /_tab$/.test(startParam) || new URLSearchParams(location.search).has('tab')
       ? 'tab' : 'courts';
     const response = fetch(`/api/app/${path}`, { headers: { Authorization: `tma ${initData}` } });
     response.catch(() => {});
@@ -32,160 +32,378 @@ window.earlyFetch = (() => {
     --bg: var(--tg-theme-secondary-bg-color, #f0f0f4);
     --section: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #ffffff));
     --text: var(--tg-theme-text-color, #111111);
-    --hint: var(--tg-theme-hint-color, #8a8a8e);
-    --link: var(--tg-theme-link-color, #2481cc);
+    --hint: var(--tg-theme-hint-color, #6d6d72);
+    --link: var(--tg-theme-link-color, #1f73b7);
     --accent: var(--tg-theme-button-color, #2481cc);
     --accent-text: var(--tg-theme-button-text-color, #ffffff);
     --header: var(--tg-theme-section-header-text-color, #6d6d72);
-    --danger: var(--tg-theme-destructive-text-color, #e53935);
+    --danger: var(--tg-theme-destructive-text-color, #d4352f);
     --separator: var(--tg-theme-section-separator-color, rgba(128, 128, 128, 0.22));
-    --radius: 12px;
-    --positive: #2e9e5b;
+    /* Telegram names no colour for "in credit" or for a quiet control, so
+       these two are ours: a green that reads on a light section and a grey
+       wash that sits on either theme. .dark swaps them for a dark one. */
+    --positive: #1b7f45;
+    --fill: rgba(120, 120, 128, 0.14);
+    --fill-strong: rgba(120, 120, 128, 0.3);
+    --radius: 14px;
+    --ease: cubic-bezier(0.16, 1, 0.3, 1);
+    /* How much of the page Telegram is holding below the screen. A sheet that
+       is not pulled up to full height can show only its top part, so anything
+       pinned to the bottom is pinned this far above it. Zero in a browser. */
+    --below: max(0px, calc(100vh - var(--tg-viewport-stable-height, 100vh)));
+    /* The side margin, widened past a notch when the phone is on its side. */
+    --gutter: max(16px, env(safe-area-inset-left), env(safe-area-inset-right));
+    /* Scrollbars, pickers and the date and time fields follow the theme too. */
+    color-scheme: light;
   }
+  :root.dark { color-scheme: dark; --positive: #4fcf85; --fill: rgba(120, 120, 128, 0.24); --fill-strong: rgba(120, 120, 128, 0.42); }
   @media (prefers-color-scheme: dark) {
     :root:not(.tg) {
-      --bg: #101014; --section: #1c1c22; --text: #f2f2f5; --hint: #8d8d96;
-      --link: #5aa9ef; --accent: #3a8fd9; --header: #8d8d96;
+      --bg: #101014; --section: #1c1c22; --text: #f2f2f5; --hint: #9a9aa3;
+      --link: #5aa9ef; --accent: #3a8fd9; --header: #9a9aa3; --danger: #ff6b61;
+      --positive: #4fcf85; --fill: rgba(120, 120, 128, 0.24); --fill-strong: rgba(120, 120, 128, 0.42);
+      color-scheme: dark;
     }
   }
   * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   html, body { margin: 0; background: var(--bg); color: var(--text); }
   body {
-    font: 16px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    padding: 12px 16px calc(24px + env(safe-area-inset-bottom));
+    font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    padding: 8px var(--gutter) calc(24px + env(safe-area-inset-bottom));
     -webkit-tap-highlight-color: transparent;
+    accent-color: var(--accent); caret-color: var(--accent);
   }
+  /* Telegram Desktop and the web client open the sheet far wider than a
+     phone; the column stops where a row is still easy to read across. */
+  #app { max-width: 560px; margin: 0 auto; transition: opacity 0.15s; }
+  ::selection { background: rgba(36, 129, 204, 0.3); background: color-mix(in srgb, var(--accent) 30%, transparent); }
   button, input, select { font: inherit; color: inherit; }
+  button { touch-action: manipulation; -webkit-user-select: none; user-select: none; }
   [hidden] { display: none !important; }
-
-  .top { display: flex; align-items: center; gap: 8px; min-height: 36px; margin: 2px 0 10px; }
-  .top h1 { font-size: 20px; margin: 0; flex: 1; letter-spacing: -0.01em; }
-  .back {
-    border: 0; background: none; color: var(--link); padding: 6px 4px 6px 0; cursor: pointer;
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .row:focus-visible, .main.open:focus-visible { outline-offset: -2px; }
+  .sr {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap;
   }
-  .sub { color: var(--hint); font-size: 14px; margin: -6px 0 12px; }
+
+  /* One drawn icon set, coloured by the text around it. Each is a mask, so
+     the page builds an icon as an ordinary element and nothing is injected
+     as markup. */
+  .ic {
+    display: inline-block; flex: none; width: 20px; height: 20px; background: currentColor;
+    -webkit-mask: var(--i) center / contain no-repeat; mask: var(--i) center / contain no-repeat;
+  }
+  .ic.sm { width: 16px; height: 16px; }
+  .ic-plus { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 5v14'/%3E%3Cpath d='M5 12h14'/%3E%3C/svg%3E"); }
+  .ic-minus { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12h14'/%3E%3C/svg%3E"); }
+  .ic-check { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E"); }
+  .ic-x { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 6 6 18'/%3E%3Cpath d='M6 6l12 12'/%3E%3C/svg%3E"); }
+  .ic-chev { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 18l6-6-6-6'/%3E%3C/svg%3E"); }
+  .ic-back { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M15 18l-6-6 6-6'/%3E%3C/svg%3E"); }
+  .ic-calendar { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 2v4'/%3E%3Cpath d='M16 2v4'/%3E%3Cpath d='M3 10h18'/%3E%3Cpath d='M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z'/%3E%3C/svg%3E"); }
+  .ic-receipt { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 2v20l2.3-1.4L9.7 22l2.3-1.4 2.3 1.4 2.4-1.4L19 22V2l-2.3 1.4L14.3 2 12 3.4 9.7 2 7.3 3.4z'/%3E%3Cpath d='M9 9h6'/%3E%3Cpath d='M9 13h6'/%3E%3C/svg%3E"); }
+  .ic-users { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/%3E%3Cpath d='M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z'/%3E%3Cpath d='M22 21v-2a4 4 0 0 0-3-3.87'/%3E%3Cpath d='M16 3.13a4 4 0 0 1 0 7.75'/%3E%3C/svg%3E"); }
+  .ic-user { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2'/%3E%3Cpath d='M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z'/%3E%3C/svg%3E"); }
+  .ic-userplus { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/%3E%3Cpath d='M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z'/%3E%3Cpath d='M19 8v6'/%3E%3Cpath d='M22 11h-6'/%3E%3C/svg%3E"); }
+  .ic-pencil { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 20h9'/%3E%3Cpath d='M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z'/%3E%3C/svg%3E"); }
+  .ic-trash { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 6h18'/%3E%3Cpath d='M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6'/%3E%3Cpath d='M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2'/%3E%3Cpath d='M10 11v6'/%3E%3Cpath d='M14 11v6'/%3E%3C/svg%3E"); }
+  .ic-lock { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z'/%3E%3Cpath d='M7 11V7a5 5 0 0 1 10 0v4'/%3E%3C/svg%3E"); }
+  .ic-alert { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z'/%3E%3Cpath d='M12 9v4'/%3E%3Cpath d='M12 17h.01'/%3E%3C/svg%3E"); }
+  .ic-gift { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 12v10H4V12'/%3E%3Cpath d='M2 7h20v5H2z'/%3E%3Cpath d='M12 22V7'/%3E%3Cpath d='M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z'/%3E%3Cpath d='M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z'/%3E%3C/svg%3E"); }
+  .ic-play { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 3l14 9-14 9z'/%3E%3C/svg%3E"); }
+  .ic-tag { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z'/%3E%3Cpath d='M7 7h.01'/%3E%3C/svg%3E"); }
+  .ic-cash { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 6h20v12H2z'/%3E%3Cpath d='M12 14a2 2 0 1 0 0-4 2 2 0 0 0 0 4z'/%3E%3Cpath d='M6 12h.01'/%3E%3Cpath d='M18 12h.01'/%3E%3C/svg%3E"); }
+  .ic-image { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z'/%3E%3Cpath d='M9 11a2 2 0 1 0 0-4 2 2 0 0 0 0 4z'/%3E%3Cpath d='M21 15l-3.09-3.09a2 2 0 0 0-2.82 0L6 21'/%3E%3C/svg%3E"); }
+
+  .top { display: flex; align-items: center; gap: 4px; min-height: 44px; margin: 0 0 8px; }
+  .top h1 {
+    flex: 1; min-width: 0; margin: 0; font-size: 22px; line-height: 1.2; font-weight: 700;
+    letter-spacing: -0.02em; overflow-wrap: anywhere;
+  }
+  .nav {
+    display: inline-flex; align-items: center; gap: 2px; flex: none; min-height: 44px; padding: 0 2px;
+    border: 0; border-radius: 8px; background: none; color: var(--link); font-weight: 500; cursor: pointer;
+  }
+  .nav.back { margin-left: -6px; padding-right: 8px; }
+  .nav:active { opacity: 0.55; }
+  .sub { color: var(--hint); font-size: 15px; margin: -4px 0 12px; }
 
   .label {
     color: var(--header); font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em;
-    margin: 18px 4px 6px;
+    margin: 22px 4px 8px;
   }
+  /* A booking's screenshot. The image is the screen: a tap zooms in on the
+     spot it landed on, and the frame then pans both ways inside itself so the
+     page, and the sheet, stay still under the finger. */
+  .proof {
+    overflow: hidden; margin: 4px 0 0; border-radius: var(--radius); background: var(--fill);
+    cursor: zoom-in; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+  }
+  .proof img { display: block; width: 100%; -webkit-user-drag: none; }
+  .proof.zoom {
+    overflow: auto; cursor: zoom-out;
+    max-height: calc(var(--tg-viewport-stable-height, 100vh) - 230px);
+  }
+  .proof.zoom img { width: 250%; max-width: none; }
+  .when-zoomed, .proof.zoom + .note .when-fit { display: none; }
+  .proof.zoom + .note .when-zoomed { display: inline; }
   .section { background: var(--section); border-radius: var(--radius); overflow: hidden; }
   .row {
-    display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px;
+    display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px;
     padding: 10px 14px; border: 0; background: none; text-align: left;
   }
   .row + .row { box-shadow: inset 0 1px 0 var(--separator); }
   button.row { cursor: pointer; }
-  button.row:active { background: var(--separator); }
+  button.row:active { background: var(--fill); }
   .row .main { flex: 1; min-width: 0; }
   .row .title { font-weight: 600; }
   .row .meta { color: var(--hint); font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  /* Who is playing is what the list is opened to read, so it wraps rather
-     than trailing off beside the Join button on a phone. */
-  .row .meta.names { white-space: normal; overflow-wrap: anywhere; }
-  .row.link { color: var(--link); }
-  .row.danger { color: var(--danger); }
+  /* Who is playing, and what a tab line was for, are what these lists are
+     opened to read, so they wrap rather than trailing off on a phone. */
+  .row .meta.multi { white-space: normal; overflow-wrap: anywhere; }
+  /* A list with nothing in it yet says so quietly, in one row. */
+  .row.meta { color: var(--hint); font-size: 14px; }
+  .row.link { color: var(--link); font-weight: 500; }
+  .row.link .main { color: var(--text); font-weight: 400; }
+  .row.danger { color: var(--danger); font-weight: 500; }
   .row:disabled { opacity: 0.45; }
-  .note { color: var(--hint); font-size: 13px; margin: 6px 4px 0; }
+  .ic-chev { width: 18px; height: 18px; color: var(--hint); opacity: 0.75; }
+  .note { color: var(--hint); font-size: 13px; line-height: 1.45; margin: 8px 4px 0; }
 
   .pill {
-    flex: none; font-size: 13px; font-weight: 600; padding: 3px 9px; border-radius: 999px;
-    background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent);
+    flex: none; min-width: 68px; font-size: 13px; font-weight: 600; padding: 5px 10px; border-radius: 999px;
+    text-align: center; background: var(--fill); color: var(--hint);
   }
-  .pill.full { background: var(--separator); color: var(--hint); }
   .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: -4px 0 4px; }
-  .tag { font-size: 13px; padding: 3px 9px; border-radius: 999px; background: var(--section); color: var(--hint); }
+  .tag {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 13px; padding: 5px 10px 5px 8px;
+    border-radius: 999px; background: var(--section); color: var(--hint);
+  }
 
+  /* A court row answers three things at a glance: when, is there room, and
+     am I on it. The day sits in a tile that fills in once you have a slot. */
   .row.court { padding-right: 12px; }
   .main.open {
-    display: flex; align-items: center; gap: 8px; border: 0; background: none; padding: 0;
-    text-align: left; cursor: pointer;
+    display: flex; align-items: center; gap: 12px; border: 0; background: none; padding: 0;
+    text-align: left;
   }
+  button.main.open { cursor: pointer; }
+  button.main.open:active { opacity: 0.6; }
   .main.open .text { flex: 1; min-width: 0; }
-  .main.open .chev { color: var(--hint); font-size: 22px; line-height: 1; }
-  .slot {
-    flex: none; min-width: 72px; height: 34px; padding: 0 14px; border: 0; border-radius: 999px;
-    background: var(--accent); color: var(--accent-text); font-weight: 600; cursor: pointer;
+  .tile {
+    flex: none; display: flex; flex-direction: column; align-items: center; width: 46px;
+    padding: 7px 0 6px; border-radius: 11px; background: var(--fill); line-height: 1;
   }
-  .slot.leave { background: var(--separator); color: var(--text); }
-  .meta.link-text { color: var(--link); }
+  .tile .dow { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); }
+  .tile .day { margin: 3px 0 2px; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  .tile .mon { font-size: 11px; font-weight: 500; color: var(--hint); }
+  .tile.mine { background: var(--accent); color: var(--accent-text); }
+  .tile.mine .dow, .tile.mine .mon { color: inherit; opacity: 0.88; }
+  .seats {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin-top: 3px;
+    color: var(--hint); font-size: 14px;
+  }
+  .pips { display: inline-flex; gap: 3px; }
+  .pips i { width: 7px; height: 7px; border-radius: 50%; background: var(--fill-strong); }
+  .pips i.on { background: var(--accent); }
+  .in { color: var(--positive); font-weight: 600; }
+  .names { display: flex; gap: 6px; margin-top: 3px; }
+  .names .ic { width: 15px; height: 15px; margin-top: 2px; }
+  .meta.link-text { color: var(--link); margin-top: 3px; }
+
+  /* Controls are drawn a little smaller than a fingertip and take taps from
+     a 44px area around them. */
+  .slot, .icon-btn { position: relative; transition: transform 0.12s var(--ease), filter 0.12s; }
+  .slot::after, .icon-btn::after { content: ""; position: absolute; inset: -6px -2px; }
+  .slot:active, .icon-btn:active, .primary:active, .chip:active { transform: scale(0.96); filter: brightness(0.94); }
+  .slot {
+    flex: none; min-width: 68px; height: 36px; padding: 0 14px; border: 0; border-radius: 999px;
+    background: var(--accent); color: var(--accent-text); font-size: 15px; font-weight: 600; cursor: pointer;
+  }
+  .slot.leave { background: var(--fill); color: var(--text); }
+  .slot:disabled, .icon-btn:disabled { opacity: 0.45; }
   .seg {
-    display: flex; gap: 4px; padding: 3px; margin: 0 0 14px; border-radius: 10px;
+    display: flex; gap: 4px; padding: 4px; margin: 0 0 14px; border-radius: 12px;
     background: var(--section);
   }
   .seg button {
-    flex: 1; min-height: 34px; border: 0; border-radius: 8px; background: none;
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    flex: 1; min-height: 40px; border: 0; border-radius: 9px; background: none;
     color: var(--hint); font-weight: 600; cursor: pointer;
   }
   .seg button.on { background: var(--accent); color: var(--accent-text); }
   .card {
-    padding: 18px 16px; border-radius: var(--radius); background: var(--section); text-align: center;
+    padding: 24px 16px 22px; border-radius: var(--radius); background: var(--section); text-align: center;
   }
   .card .big {
-    font-size: 34px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums;
+    font-size: 40px; line-height: 1.1; font-weight: 700; letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
   }
-  .card .what { color: var(--hint); margin-top: 2px; }
-  .card.credit .big { color: var(--positive); }
-  .amount { flex: none; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .card .what {
+    display: inline-flex; align-items: center; gap: 5px; margin-top: 6px; color: var(--hint); font-size: 15px;
+  }
+  .card.credit .big, .card.credit .what .ic, .card.settled .what .ic { color: var(--positive); }
+  .amount { flex: none; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .amount.credit { color: var(--positive); }
+  .amount.none { color: var(--hint); font-weight: 400; }
   .wrap { overflow-wrap: anywhere; }
   .icon-btn {
-    flex: none; min-width: 40px; height: 32px; padding: 0 10px; border-radius: 8px; border: 0;
-    background: var(--separator); cursor: pointer; font-size: 14px; font-weight: 600;
+    display: inline-flex; align-items: center; justify-content: center; flex: none;
+    min-width: 44px; height: 36px; padding: 0 10px; border-radius: 10px; border: 0;
+    background: var(--fill); cursor: pointer; font-size: 14px; font-weight: 600;
+    font-variant-emoji: text;
   }
   .icon-btn.on { background: var(--accent); color: var(--accent-text); }
   .icon-btn.remove { color: var(--danger); }
+  .icon-btn.ghost { background: none; color: var(--hint); }
+  .icon-btn .ic { width: 18px; height: 18px; }
+
+  /* The same initial-on-a-colour Telegram draws for anyone without a photo,
+     so a roster scans by person rather than by reading every handle. */
+  .avatar {
+    flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%;
+    color: #fff; font-size: 15px; font-weight: 600; line-height: 1;
+  }
+  .av0 { background: #c0392b; } .av1 { background: #b35a00; } .av2 { background: #6f52c4; }
+  .av3 { background: #23803f; } .av4 { background: #0f7f8c; } .av5 { background: #1f6fbf; }
+  .av6 { background: #b03a75; }
+  .avatar.glyph { background: var(--fill); color: var(--link); }
+
+  .receipt .ic-check { color: var(--positive); }
 
   .switch { position: relative; flex: none; width: 46px; height: 28px; }
-  .switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+  .switch input { position: absolute; inset: -8px 0; opacity: 0; margin: 0; cursor: pointer; }
   .switch span {
-    position: absolute; inset: 0; border-radius: 999px; background: var(--separator);
+    position: absolute; inset: 0; border-radius: 999px; background: var(--fill-strong);
     transition: background 0.15s;
   }
   .switch span::after {
     content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px;
     border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
-    transition: transform 0.15s;
+    transition: transform 0.2s var(--ease);
   }
   .switch input:checked + span { background: var(--accent); }
   .switch input:checked + span::after { transform: translateX(18px); }
+  .switch input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .switch input:disabled + span { opacity: 0.45; }
 
-  .field { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 6px 14px; }
+  .field { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 6px 14px; }
   .field + .field { box-shadow: inset 0 1px 0 var(--separator); }
   .field label { flex: 1; }
   .field input:not([type=checkbox]), .field select {
-    flex: none; width: 52%; min-height: 36px; padding: 4px 8px; text-align: right;
-    border: 0; border-radius: 8px; background: var(--bg);
+    flex: none; width: 52%; min-height: 40px; padding: 4px 10px; text-align: right;
+    border: 0; border-radius: 9px; background: var(--bg);
   }
+  .field input:focus-visible, .field select:focus-visible { outline-offset: 0; }
+  /* The club's five courts, one tap each, so the keyboard only comes up for
+     a court that is none of them. */
+  .chips { display: flex; gap: 8px; padding: 10px 14px 12px; }
+  .chip {
+    flex: 1; min-width: 0; min-height: 44px; border: 0; border-radius: 10px; background: var(--bg);
+    font-weight: 600; font-variant-numeric: tabular-nums; cursor: pointer;
+    transition: transform 0.12s var(--ease), filter 0.12s;
+  }
+  .chip.on { background: var(--accent); color: var(--accent-text); }
 
   .primary {
-    display: block; width: 100%; margin-top: 18px; min-height: 48px; border: 0;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    width: 100%; margin-top: 18px; min-height: 50px; border: 0;
     border-radius: var(--radius); background: var(--accent); color: var(--accent-text);
-    font-weight: 600; cursor: pointer;
+    font-size: 17px; font-weight: 600; cursor: pointer;
+    transition: transform 0.12s var(--ease), filter 0.12s;
   }
   .primary:disabled { opacity: 0.55; }
-  .warning {
-    margin-top: 12px; padding: 10px 14px; border-radius: var(--radius); font-size: 14px;
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
+  /* The list's one action stays in reach under a long list of courts instead
+     of waiting below the last of them. */
+  .dock {
+    position: sticky; bottom: var(--below); z-index: 2;
+    margin: 6px calc(0px - var(--gutter)) calc(-24px - env(safe-area-inset-bottom));
+    padding: 14px var(--gutter) calc(14px + env(safe-area-inset-bottom));
+    background: linear-gradient(to top, var(--bg) 70%, transparent);
   }
+  .dock .primary { margin-top: 0; box-shadow: 0 8px 18px -10px var(--accent); }
+  .warning {
+    display: flex; gap: 10px; margin-top: 12px; padding: 12px 14px; border-radius: var(--radius); font-size: 14px;
+    background: rgba(229, 57, 53, 0.12); background: color-mix(in srgb, var(--danger) 12%, transparent);
+  }
+  .warning .ic { color: var(--danger); margin-top: 1px; }
 
-  .empty { text-align: center; color: var(--hint); padding: 48px 12px; }
-  .empty .big { font-size: 40px; margin-bottom: 8px; }
+  .empty { text-align: center; color: var(--hint); padding: 44px 20px 28px; }
+  .empty .badge {
+    display: grid; place-items: center; width: 64px; height: 64px; margin: 0 auto 14px; border-radius: 50%;
+    background: var(--fill); color: var(--accent);
+  }
+  .empty .badge .ic { width: 30px; height: 30px; }
+  .empty .badge.danger { color: var(--danger); }
+  .empty .head { margin-bottom: 4px; color: var(--text); font-size: 17px; font-weight: 600; }
+
+  /* The first screen's shape while its answer is on the way. */
+  .bone { height: 14px; margin: 5px 0; border-radius: 7px; background: var(--fill); animation: pulse 0.9s ease-in-out infinite alternate; }
+  .bone.h1 { width: 96px; height: 24px; margin: 10px 0 18px; }
+  .bone.bar { height: 48px; margin: 0 0 14px; border-radius: 12px; }
+  .bone.tile { width: 46px; height: 52px; margin: 0; border-radius: 11px; }
+  .bone.chip { width: 68px; height: 36px; margin: 0; border-radius: 999px; }
+  .bone.block { margin: 12px 0; border-radius: var(--radius); }
+  @keyframes pulse { to { opacity: 0.45; } }
 
   .toast {
-    position: fixed; left: 16px; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom));
-    padding: 12px 14px; border-radius: var(--radius); font-size: 14px;
-    background: rgba(30, 30, 34, 0.94); color: #fff; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+    position: fixed; left: var(--gutter); right: var(--gutter); bottom: calc(16px + var(--below) + env(safe-area-inset-bottom));
+    display: flex; gap: 10px; max-width: 528px; margin: 0 auto;
+    padding: 12px 14px; border-radius: var(--radius); font-size: 14px; line-height: 1.4;
+    background: rgba(30, 30, 34, 0.96); color: #fff; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
     transform: translateY(calc(100% + 40px)); visibility: hidden; z-index: 10;
     /* It sits over the bottom of a half-height sheet; taps go through it. */
     pointer-events: none;
-    transition: transform 0.2s ease-out, visibility 0s linear 0.2s;
+    transition: transform 0.2s ease-in, visibility 0s linear 0.2s;
   }
-  .toast.show { transform: none; visibility: visible; transition: transform 0.2s ease-out; }
-  .busy { opacity: 0.6; pointer-events: none; }
+  .toast::before {
+    content: ""; flex: none; width: 8px; height: 8px; margin-top: 6px; border-radius: 50%; background: #4fcf85;
+  }
+  .toast[data-kind=error]::before { background: #ff6b61; }
+  .toast[data-kind=warning]::before { background: #ffc24a; }
+  .toast.show { transform: none; visibility: visible; transition: transform 0.32s var(--ease); }
+  /* Clear of the docked button, where there is one. */
+  body:has(.dock) .toast { bottom: calc(92px + var(--below) + env(safe-area-inset-bottom)); }
+
+  /* A request in flight: taps wait at once, but the screen only dims and
+     the bar only shows if the answer is slow, so a quick Join does not
+     flash the whole page. */
+  .busy { pointer-events: none; }
+  .busy #app { opacity: 0.6; transition: opacity 0.2s 0.3s; }
+  .progress {
+    position: fixed; top: 0; left: 0; right: 0; height: 3px; overflow: hidden; opacity: 0;
+    pointer-events: none; z-index: 11;
+  }
+  .progress::before {
+    content: ""; position: absolute; inset: 0; width: 40%; border-radius: 3px; background: var(--accent);
+    transform: translateX(-100%);
+  }
+  .busy .progress { opacity: 1; transition: opacity 0.1s 0.25s; }
+  .busy .progress::before { animation: slide 1s 0.25s ease-in-out infinite; }
+  @keyframes slide { to { transform: translateX(250%); } }
+
+  /* A screen that has just been opened settles in; one redrawn in place
+     (a Join, a refresh) does not move. */
+  #app.enter > * { animation: settle 0.3s var(--ease) both; }
+  @keyframes settle { from { opacity: 0; transform: translateY(8px); } }
+
+  @media (hover: hover) {
+    button.row:hover { background: var(--fill); }
+    .slot:hover, .primary:hover, .icon-btn:hover, .chip:hover { filter: brightness(1.06); }
+    .nav:hover { opacity: 0.75; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important; animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important; transition-delay: 0s !important;
+    }
+  }
 </style>
 </head>
 <body>
+<div class="progress" aria-hidden="true"></div>
 <main id="app"></main>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script>
@@ -197,8 +415,16 @@ const inTelegram = Boolean(tg && tg.initData);
 // screens can be checked without Telegram. Nothing it does reaches the bot:
 // the API refuses any request Telegram did not sign.
 const preview = !inTelegram && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+// Telegram's theme names no green and no quiet fill, so the page keeps a
+// light and a dark pair of its own and follows the chat's scheme between them.
+function syncScheme() {
+  const root = document.documentElement.classList;
+  if (tg.colorScheme === 'dark') root.add('dark'); else root.remove('dark');
+}
 if (inTelegram) {
   document.documentElement.classList.add('tg');
+  syncScheme();
+  if (tg.onEvent) tg.onEvent('themeChanged', syncScheme);
   tg.ready();
 }
 
@@ -241,12 +467,42 @@ function syncControls() {
     if (formChanged() || running) tg.enableClosingConfirmation();
     else tg.disableClosingConfirmation();
   }
+  // Dragging a zoomed screenshot downwards is a pan, not a pull on the sheet,
+  // so the swipe that minimises the app is off while one is open.
+  if (supports('7.7') && tg.disableVerticalSwipes && tg.enableVerticalSwipes) {
+    if (state.screen === 'proof') tg.disableVerticalSwipes();
+    else tg.enableVerticalSwipes();
+  }
 }
 if (nativeFormButton) tg.MainButton.onClick(() => {
   if (state.screen === 'form' && !running) save(null, Boolean(state.conflict));
 });
+let proofGeneration = 0;
+let pendingProof = null;
+
+// Telegram may launch a sheet before the WebView becomes visible. Wait
+// for both signals before fetching the photo, then consume the intent once.
+function openWhenVisible() {
+  if (!pendingProof || document.hidden || tg.isActive === false) return;
+  const { entry, screen } = pendingProof;
+  pendingProof = null;
+  if (screen === state) return openProof(entry, null);
+}
+function hideProof() {
+  proofGeneration++;
+  if (state.screen === 'proof') back(false);
+}
+window.addEventListener('pagehide', hideProof);
+if (inTelegram && tg.onEvent) {
+  tg.onEvent('deactivated', hideProof);
+  tg.onEvent('activated', openWhenVisible);
+}
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && !running) refresh();
+  if (document.visibilityState !== 'visible') hideProof();
+  if (document.visibilityState === 'visible') {
+    if (pendingProof) openWhenVisible();
+    else if (!running) refresh();
+  }
 });
 
 // ---- Small DOM helper. Every name on screen arrives as text, never HTML.
@@ -266,12 +522,27 @@ function h(tag, props, ...children) {
   return node;
 }
 
+// One of the drawn icons in the stylesheet, coloured by the text around it.
+// Decoration only: the words beside it, or the button's label, carry the meaning.
+function icon(name, extra) {
+  return h('span', { class: `ic ic-${name}${extra ? ` ${extra}` : ''}`, 'aria-hidden': 'true' });
+}
+
+// The initial on a colour that Telegram draws for anyone without a photo. The
+// colour comes from the name, so a person keeps theirs from screen to screen.
+function avatar(name) {
+  const letters = [...String(name || '').replace(/^@/, '')];
+  const tone = letters.reduce((sum, letter) => (sum * 31 + letter.codePointAt(0)) % 7, 0);
+  return h('span', { class: `avatar av${tone}`, 'aria-hidden': 'true' }, (letters[0] || '?').toUpperCase());
+}
+
 // ---- Feedback
 let toastTimer;
 function toast(message, kind = 'success') {
   if (!message) return;
   const node = document.getElementById('toast');
   node.textContent = message;
+  node.setAttribute('data-kind', kind);
   node.classList.add('show');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => node.classList.remove('show'), 3200);
@@ -333,6 +604,10 @@ function withTimeout(start) {
 
 // The body is read inside the same deadline as the headers.
 async function readAnswer(response) {
+  if (response.ok && response.headers.get('Content-Type') === 'image/jpeg') {
+    return { response, data: { ok: true, blob: await response.blob(),
+      remaining: Number(response.headers.get('X-Remaining-Ms')) } };
+  }
   let data = {};
   try { data = await response.json(); } catch { /* an empty body reads as a failure */ }
   return { response, data };
@@ -403,13 +678,18 @@ function go(screen, extra = {}, push = true) {
 // Back shows the screen as it was left, at once, and refreshes it behind:
 // waiting on the round trip left the old screen greyed out, and a failed
 // reload left it on show while its buttons acted on the screen behind it.
-async function back() {
+async function back(reload = true) {
   if (formChanged() && !(await confirmAction('Discard your unsaved booking changes?'))) return;
   const previous = trail.pop();
   if (!previous) return;
+  if (state.screen === 'proof') {
+    clearTimeout(state.timer);
+    clearTimeout(state.accessTimer);
+    URL.revokeObjectURL(state.url);
+  }
   state = previous;
   render();
-  refresh();
+  if (reload !== false) refresh();
 }
 if (inTelegram) tg.BackButton.onClick(back);
 
@@ -420,6 +700,7 @@ async function refresh() {
   const shown = state;
   const started = actions;
   const paths = {
+    screenshots: () => 'screenshots',
     list: () => 'courts',
     tab: () => 'tab',
     court: () => `court/${shown.court.id}`,
@@ -443,7 +724,9 @@ async function refresh() {
   const typing = document.activeElement && app.contains(document.activeElement)
     && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
   if (typing) return;
-  if (shown.screen === 'list' || shown.screen === 'tab') {
+  if (shown.screen === 'screenshots') {
+    shown.data = result;
+  } else if (shown.screen === 'list' || shown.screen === 'tab') {
     shown.data = result;
     roots[shown.screen] = result;
   } else if (shown.screen === 'court') {
@@ -460,40 +743,175 @@ function header(title) {
   if (inTelegram) {
     if (showBack) tg.BackButton.show(); else tg.BackButton.hide();
   }
-  return h('div', { class: 'top' },
-    !inTelegram && showBack ? h('button', { class: 'back', onclick: back }, '‹ Back') : null,
+  return h('header', { class: 'top' },
+    !inTelegram && showBack ? h('button', { class: 'nav back', onclick: back }, icon('back'), 'Back') : null,
     h('h1', null, title),
-    h('button', { class: 'back', onclick: closeApp, 'aria-label': 'Close' }, 'Close'));
+    h('button', { class: 'nav', onclick: closeApp }, 'Close'));
 }
 
 // ---- Screens
 // A background refresh keeps the scroll position; a new screen starts at the top.
+// Only a screen that was not the one on show settles in: a Join or a refresh
+// redraws the same screen, and that must not move under the person's thumb.
+let drawn = null;
 function render(keepScroll = false) {
-  const screens = { loading, blocked, failed, list, court, form, tab, person };
+  const screens = { loading, blocked, failed, list, court, form, tab, person, screenshots, proof };
+  if (state.screen !== drawn && drawn !== 'loading') app.classList.add('enter');
+  else app.classList.remove('enter');
+  drawn = state.screen;
   app.replaceChildren(...[].concat(screens[state.screen]()).flat(Infinity).filter(Boolean));
   syncControls();
   if (!keepScroll) window.scrollTo(0, 0);
 }
 
+// A screen with nothing to list, or nothing it can show: an icon, a line that
+// says what happened, and a line that says what to do about it.
+function notice(name, head, detail, tone) {
+  return h('div', { class: 'empty' },
+    h('div', { class: tone ? `badge ${tone}` : 'badge' }, icon(name)),
+    head ? h('div', { class: 'head' }, head) : null,
+    detail ? h('div', null, detail) : null);
+}
+
+// A screenshot is named "Court 4 · Tue 28 Oct · 9:00 pm". Split, it reads the
+// way the court list does; a name in any other shape is shown as it came.
+function shotParts(entry) {
+  const [court, date, time, ...more] = String(entry.label).split(' · ');
+  return time && !more.length ? { court, date, time } : null;
+}
+
+function screenshots() {
+  const rows = state.data.entries.map((entry) => {
+    const parts = shotParts(entry);
+    const tile = parts && dateTile(parts);
+    return h('button', { class: 'row', onclick: (event) => openProof(entry, event.currentTarget) },
+      tile || icon('image'),
+      h('span', { class: 'main title' }, tile ? `${parts.time} · ${parts.court}` : entry.label),
+      icon('chev'));
+  });
+  return [header('Screenshots'), rows.length ? [
+    h('div', { class: 'section' }, rows),
+    h('div', { class: 'note' },
+      'Open to whoever booked the court and to group admins, until the court ends.'),
+  ] : notice('image', 'No screenshots', 'No active screenshots are available to you in this group.')];
+}
+
+async function openProof(entry, button) {
+  pendingProof = null;
+  const generation = ++proofGeneration;
+  const shown = state;
+  const started = Date.now();
+  const result = await run(button, () => api('GET', 'screenshots/' + entry.id));
+  if (!result || state !== shown || generation !== proofGeneration || document.hidden
+      || tg.isActive === false || blockedBy(result)) return;
+  const delay = result.remaining - (Date.now() - started);
+  if (!result.blob || !(delay > 0)) {
+    toast(result.message || 'Screenshot unavailable.', 'error');
+    refresh();
+    return;
+  }
+  if (inTelegram && tg.expand) tg.expand();
+  const url = URL.createObjectURL(result.blob);
+  go('proof', { entry, url, until: Date.now() + delay });
+  const photo = state;
+  photo.accessTimer = setTimeout(() => checkProofAccess(photo), 60000);
+  photo.timer = setTimeout(() => { if (state === photo) back(); }, Math.min(delay, 2147483647));
+}
+
+// Cancellation and permission changes can precede court end. Check the
+// authorized list while the photo is open without downloading the JPEG again.
+async function checkProofAccess(photo) {
+  if (state !== photo) return;
+  const list = await api('GET', 'screenshots').catch(() => null);
+  if (state !== photo) return;
+  if (list?.ok && list.entries?.some(entry => entry.id === photo.entry.id)) {
+    photo.accessTimer = setTimeout(() => checkProofAccess(photo), 60000);
+    return;
+  }
+  back(false);
+  if (list && blockedBy(list)) return;
+  if (list?.ok) {
+    go('screenshots', { data: list }, false);
+    toast('This screenshot is no longer available.', 'error');
+  } else {
+    go('failed', { message: 'Could not verify access to this screenshot.' }, false);
+  }
+}
+
+// Zooms the screenshot in on one spot of it (0 to 1 across and down), or back
+// out. Zoomed, the frame scrolls so that spot stays where it was tapped.
+function zoomProof(frame, across, down) {
+  if (!frame.classList.toggle('zoom')) return;
+  const image = frame.firstElementChild;
+  frame.scrollLeft = across * image.offsetWidth - frame.clientWidth / 2;
+  frame.scrollTop = down * image.offsetHeight - frame.clientHeight / 2;
+}
+
+// When the screenshot stops being available, on this phone's clock.
+function closingTime(until) {
+  if (!until) return '';
+  const at = new Date(until);
+  const time = at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return at.toDateString() === new Date().toDateString() ? time
+    : `${at.toLocaleDateString([], { weekday: 'short' })} ${time}`;
+}
+
+function proof() {
+  const parts = shotParts(state.entry);
+  const closes = closingTime(state.until);
+  return [
+    header(parts ? parts.court : 'Screenshot'),
+    h('div', { class: 'sub' }, parts ? `${parts.date} · ${parts.time}` : state.entry.label),
+    h('div', {
+      class: 'proof', role: 'button', tabIndex: 0, 'aria-label': 'Zoom the screenshot in or out',
+      onclick: (event) => {
+        const box = event.currentTarget.firstElementChild.getBoundingClientRect();
+        zoomProof(event.currentTarget, (event.clientX - box.left) / box.width,
+          (event.clientY - box.top) / box.height);
+      },
+      onkeydown: (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        zoomProof(event.currentTarget, 0.5, 0.5);
+      },
+    }, h('img', { src: state.url, alt: `Booking screenshot, ${state.entry.label}` })),
+    h('div', { class: 'note' },
+      h('span', { class: 'when-fit' }, 'Tap the image to zoom in.'),
+      h('span', { class: 'when-zoomed' }, 'Drag to move around. Tap again to zoom out.'),
+      closes ? ` It closes at ${closes}, when the court ends.` : null),
+    h('div', { class: 'dock' }, h('button', { class: 'primary', onclick: back }, 'Done')),
+  ];
+}
+
+// The outline of the screen that is on its way (the court list, the tab, the
+// screenshots or one screenshot), so it takes its place instead of jumping in
+// under a line of text.
 function loading() {
-  return h('div', { class: 'empty' }, 'Loading…');
+  const bone = (kind, style) => h('div', { class: kind ? `bone ${kind}` : 'bone', style });
+  const rows = (widths, slots) => h('div', { class: 'section' }, widths.map((width) => h('div', { class: 'row' },
+    bone('tile'),
+    h('div', { class: 'main' }, bone('', `width:${width}`), slots ? bone('', 'width:34%') : null),
+    slots ? bone('chip') : null)));
+  const shapes = {
+    list: () => [bone('h1'), bone('bar'), rows(['58%', '46%', '52%'], true)],
+    tab: () => [bone('h1'), bone('bar'), bone('block', 'height:118px'), rows(['52%', '44%'], false)],
+    shots: () => [bone('h1'), rows(['52%', '46%'], false)],
+    photo: () => [bone('h1'), bone('', 'width:44%'), bone('block', 'height:340px')],
+  };
+  return h('div', { role: 'status', 'aria-label': 'Loading' }, (shapes[state.shape] || shapes.list)());
 }
 
 // The first screen could not load. Unlike "blocked", this can be tried again.
 function failed() {
   return [
-    h('div', { class: 'empty' },
-      h('div', { class: 'big' }, '⚠️'),
-      h('div', null, state.message)),
+    notice('alert', 'Could not load', state.message, 'danger'),
     h('button', { class: 'primary', onclick: () => start() }, 'Try again'),
   ];
 }
 
 function blocked() {
   return [
-    h('div', { class: 'empty' },
-      h('div', { class: 'big' }, '🔒'),
-      h('div', null, state.message)),
+    notice('lock', null, state.message),
     h('button', { class: 'primary', onclick: closeApp }, 'Close'),
   ];
 }
@@ -506,7 +924,7 @@ function playerNames(players) {
 // slot first, since that is what most people open this for.
 function slotControl(court) {
   const room = court.capacity - court.heads;
-  if (court.started) return h('span', { class: 'pill full' }, 'Playing');
+  if (court.started) return h('span', { class: 'pill' }, 'Playing');
   if (court.mine) {
     return h('button', {
       class: 'slot leave', onclick: (event) => moveSlot(event.currentTarget, court, 'leave'),
@@ -517,17 +935,52 @@ function slotControl(court) {
       class: 'slot', onclick: (event) => moveSlot(event.currentTarget, court, 'join'),
     }, 'Join');
   }
-  return h('span', { class: 'pill full' }, 'Full');
+  return h('span', { class: 'pill' }, 'Full');
+}
+
+// "Tue 28 Oct" as a small calendar tile, filled in on a court the person is
+// on. A date in any other shape gets no tile and stays in the row's title.
+function dateTile(court) {
+  const parts = /^(\S+) (\d{1,2}) (\S+)$/.exec(court.date || '');
+  if (!parts) return null;
+  return h('div', { class: court.mine ? 'tile mine' : 'tile', role: 'img', 'aria-label': court.date },
+    h('span', { class: 'dow' }, parts[1]),
+    h('span', { class: 'day' }, parts[2]),
+    h('span', { class: 'mon' }, parts[3]));
+}
+
+// One dot a slot, filled for each one taken, and the same thing in words.
+function seats(court) {
+  const room = court.capacity - court.heads;
+  const pips = [];
+  for (let slot = 0; slot < court.capacity; slot += 1) {
+    pips.push(h('i', { class: slot < court.heads ? 'on' : '' }));
+  }
+  // A court the person is on says so first, and keeps the count short so the
+  // line still fits beside Leave on a narrow phone.
+  const short = court.started ? '' : room > 0 ? ` · ${room} left` : ' · full';
+  const status = court.started ? 'Roster locked'
+    : room > 0 ? `${room} ${room === 1 ? 'slot' : 'slots'} left` : 'No slots left';
+  return h('div', { class: 'seats' },
+    h('span', { class: 'pips', 'aria-hidden': 'true' }, pips),
+    h('span', null,
+      court.mine ? [h('span', { class: 'in' }, 'You’re in'), short] : status,
+      h('span', { class: 'sr' }, `, ${court.heads} of ${court.capacity} taken`)));
 }
 
 function courtRow(court, admin) {
-  const room = court.capacity - court.heads;
   const names = playerNames(court.players);
+  const tile = dateTile(court);
   const text = [
-    h('div', { class: 'title' }, `${court.court} · ${court.date}`),
-    h('div', { class: 'meta' },
-      `${court.time} · ${room > 0 ? `${room} left` : 'full'} · ${court.heads}/${court.capacity}`),
-    names ? h('div', { class: 'meta names' }, `👥 ${names}`) : null,
+    h('div', { class: 'title' }, tile ? `${court.time} · ${court.court}` : `${court.court} · ${court.date}`),
+    tile ? null : h('div', { class: 'meta' }, court.time),
+    seats(court),
+    names ? h('div', { class: 'meta multi names' }, icon('users'), h('span', null, names)) : null,
+    // Named only when somebody other than the organiser booked it, and not to
+    // the booker themselves, who gets "Your booking" below instead. The pinned
+    // schedule used to say this; it is one line a court now.
+    court.bookedBy && !court.booker ? h('div', { class: 'meta multi names' },
+      icon('user'), h('span', null, `Booked by ${court.bookedBy}`)) : null,
   ];
   // An admin opens the court to manage it; whoever booked it opens it to change
   // or cancel it; anyone else's row is only its slot.
@@ -536,17 +989,18 @@ function courtRow(court, admin) {
   return h('div', { class: 'row court' },
     open
       ? h('button', { class: 'main open', onclick: open },
+        tile,
         h('div', { class: 'text' }, text,
-          !admin ? h('div', { class: 'meta link-text' }, 'Your booking · change or cancel') : null),
-        h('span', { class: 'chev', 'aria-hidden': 'true' }, '›'))
-      : h('div', { class: 'main' }, text),
+          !admin ? h('div', { class: 'meta multi link-text' }, 'Your booking · change or cancel') : null),
+        icon('chev'))
+      : h('div', { class: 'main open' }, tile, h('div', { class: 'text' }, text)),
     slotControl(court));
 }
 
 // Courts and the tab are the two roots; the switch under the header moves
 // between them without stacking either on the back trail.
 function sections(current) {
-  const option = (key, label, open) => h('button', {
+  const option = (key, symbol, label, open) => h('button', {
     class: current === key ? 'on' : '', 'aria-pressed': current === key ? 'true' : 'false',
     onclick: () => {
       if (current === key) return;
@@ -560,23 +1014,36 @@ function sections(current) {
         open(false).then((shown) => { if (shown) trail = []; });
       }
     },
-  }, label);
+  }, icon(symbol), label);
   return h('div', { class: 'seg', role: 'group' },
-    option('list', '🎾 Courts', loadList), option('tab', '🧾 Tab', loadTab));
+    option('list', 'calendar', 'Courts', loadList), option('tab', 'receipt', 'Tab', loadTab));
 }
 
 function list() {
   const { courts, admin } = state.data;
+  const receipt = state.slotReceipt;
   return [
     header('Courts'),
     sections('list'),
+    receipt ? h('div', { class: 'section receipt', role: 'status', 'aria-live': 'polite', style: 'margin-bottom:12px' },
+      h('div', { class: 'row' },
+        icon('check'),
+        h('div', { class: 'main' }, h('div', { class: 'title' }, receipt.message),
+          h('div', { class: 'meta multi' }, `${receipt.court.court} · ${receipt.court.date} · ${receipt.court.time}`)),
+        receipt.undo ? h('button', { class: 'icon-btn',
+          onclick: (event) => moveSlot(event.currentTarget, receipt.court, 'undo', receipt.undo),
+        }, '↩ Undo') : null,
+        h('button', { class: 'icon-btn ghost', 'aria-label': 'Dismiss confirmation',
+          onclick: () => { delete state.slotReceipt; render(true); },
+        }, icon('x')))) : null,
     courts.length
       ? h('div', { class: 'section' }, courts.map((court) => courtRow(court, admin)))
-      : h('div', { class: 'empty' }, h('div', { class: 'big' }, '🎾'), 'Nothing booked yet.'),
-    h('div', { class: 'note' }, admin
+      : notice('calendar', 'Nothing booked yet.', 'Add a booking and it shows here and on the pinned board.'),
+    courts.length ? h('div', { class: 'note' }, admin
       ? 'Tap a court to seat or remove players, or to change it.'
-      : 'You can see who is playing on the courts you are on.'),
-    h('button', { class: 'primary', onclick: () => openForm(null) }, '➕ Add booking'),
+      : 'You can see who is playing on the courts you are on.') : null,
+    h('div', { class: 'dock' },
+      h('button', { class: 'primary', onclick: () => openForm(null) }, icon('plus'), 'Add booking')),
   ];
 }
 
@@ -586,15 +1053,16 @@ function court() {
   const friend = Boolean(state.friend);
   const seatable = c.seat.candidates.length && room >= (friend ? 2 : 1);
   const tags = [
-    c.started && '▶ In progress',
-    c.free && '🆓 Free court — nobody is billed',
-    c.bookedBy && `📝 Booked by ${c.bookedBy}`,
+    c.started && ['play', 'In progress'],
+    c.free && ['tag', 'Free court — nobody is billed'],
+    c.bookedBy && ['user', `Booked by ${c.bookedBy}`],
   ].filter(Boolean);
 
   const roster = c.players.map((player) =>
     h('div', { class: 'row' },
+      avatar(player.name),
       h('div', { class: 'main' },
-        h('div', null, player.name),
+        h('div', { class: 'wrap' }, player.name),
         player.heads > 1 ? h('div', { class: 'meta' },
           player.unbilled ? 'Bringing a friend · plays free' : 'Bringing a friend · two shares') : null),
       h('button', {
@@ -613,7 +1081,7 @@ function court() {
             act(button, 'kick', { player: player.id });
           }
         },
-      }, '✕')));
+      }, icon('x'))));
 
   const seatRows = [];
   if (c.seat.candidates.length && room >= 1) {
@@ -634,7 +1102,7 @@ function court() {
           onclick: (event) => act(event.currentTarget, 'seat', {
             slug: player.slug, heads: friend ? 2 : 1,
           }),
-        }, `➕ ${player.name}`));
+        }, avatar(player.name), h('span', { class: 'main wrap' }, player.name), icon('plus')));
       }
     }
   }
@@ -642,13 +1110,16 @@ function court() {
     seatRows.push(h('button', {
       class: 'row link',
       onclick: (event) => act(event.currentTarget, 'guest', { on: !c.seat.guest.on }),
-    }, c.seat.guest.on ? `➖ ${c.seat.host} +1 — guest off` : `🎁 ${c.seat.host} +1 — free guest`));
+    }, h('span', { class: 'avatar glyph', 'aria-hidden': 'true' }, icon(c.seat.guest.on ? 'minus' : 'gift')),
+    h('span', { class: 'main wrap' },
+      c.seat.guest.on ? `${c.seat.host} +1 — guest off` : `${c.seat.host} +1 — free guest`)));
   }
 
   return [
     header(c.court),
     h('div', { class: 'sub' }, `${c.date} · ${c.time}`),
-    tags.length ? h('div', { class: 'tags' }, tags.map((tag) => h('span', { class: 'tag' }, tag))) : null,
+    tags.length ? h('div', { class: 'tags' },
+      tags.map(([symbol, text]) => h('span', { class: 'tag' }, icon(symbol, 'sm'), text))) : null,
 
     h('div', { class: 'label' }, `Players · ${c.heads}/${c.capacity}`),
     roster.length ? h('div', { class: 'section' }, roster)
@@ -668,10 +1139,11 @@ function court() {
         // The capacity on screen, so a retry cannot raise it a second time.
         class: 'row link',
         onclick: (event) => act(event.currentTarget, 'capacity', { expected: c.capacity }),
-      }, `👥 Room for ${c.capacity + 1}`) : null,
-      h('button', { class: 'row link', onclick: () => openForm(c) }, '✏️ Change date, court or time'),
+      }, icon('userplus'), `Open a slot · room for ${c.capacity + 1}`) : null,
+      h('button', { class: 'row link', onclick: () => openForm(c) },
+        icon('pencil'), 'Change date, court or time'),
       h('button', { class: 'row danger', onclick: (event) => remove(event.currentTarget) },
-        '🗑 Delete booking')),
+        icon('trash'), 'Delete booking')),
   ];
 }
 
@@ -689,10 +1161,27 @@ function form() {
       const warning = document.getElementById('conflict');
       if (warning) warning.remove();
       const button = document.getElementById('save-button');
-      if (button) button.textContent = editing ? '✅ Save changes' : '✅ Add booking';
+      if (button) button.textContent = editing ? 'Save changes' : 'Add booking';
     }
     syncControls();
   };
+  // Courts 1 to 5, as the chat's picker offers them. A tap fills the box
+  // through the same path as typing; the box stays for a letter or a name.
+  const chips = ['1', '2', '3', '4', '5'].map((number) => h('button', {
+    type: 'button', 'aria-label': `Court ${number}`,
+    onclick: () => {
+      set('court')({ target: { type: 'text', value: number } });
+      const box = document.getElementById('court');
+      if (box) box.value = number;
+      paintChips();
+    },
+  }, number));
+  const paintChips = () => chips.forEach((chip, index) => {
+    const on = String(values.court).trim() === String(index + 1);
+    chip.className = on ? 'chip on' : 'chip';
+    chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  paintChips();
   // Moving the start carries the finish with it, keeping the length, so an
   // 8–9pm court moved to 9pm is 9–10pm rather than refused as finishing
   // before it starts. Capped at closing; the server still checks the rest.
@@ -717,9 +1206,10 @@ function form() {
       field('Start', h('input', { type: 'time', value: values.start, step: 900, min: '07:00', max: '21:00', oninput: setStart })),
       field('Finish', h('input', { id: 'finish', type: 'time', value: values.end, step: 900, min: '07:15', max: '22:00', oninput: set('end') })),
       field('Court', h('input', {
-        type: 'text', value: values.court, placeholder: '4 or A', maxLength: 12,
-        autocomplete: 'off', oninput: set('court'),
-      }))),
+        id: 'court', type: 'text', value: values.court, placeholder: '4 or A', maxLength: 12,
+        autocomplete: 'off', enterKeyHint: 'done', oninput: (event) => { set('court')(event); paintChips(); },
+      })),
+      h('div', { class: 'chips', role: 'group', 'aria-label': 'Pick a court' }, chips)),
     !editing && state.admin ? [
       h('div', { class: 'label' }, 'Admin'),
       h('div', { class: 'section' },
@@ -736,16 +1226,18 @@ function form() {
     ] : null,
     h('div', { class: 'note' }, 'Courts run 7am to 10pm. No finish time means one hour.'),
     state.conflict ? h('div', { class: 'warning', id: 'conflict' },
-      h('div', null, h('b', null, state.conflict.message)),
-      state.conflict.conflicts.map((line) => h('div', null, line))) : null,
+      icon('alert'),
+      h('div', null,
+        h('div', null, h('b', null, state.conflict.message)),
+        state.conflict.conflicts.map((line) => h('div', null, line)))) : null,
     !nativeFormButton ? h('button', {
       class: 'primary', id: 'save-button',
       onclick: (event) => save(event.currentTarget, Boolean(state.conflict)),
-    }, state.conflict ? '⚠️ Save anyway' : (editing ? '✅ Save changes' : '✅ Add booking')) : null,
+    }, state.conflict ? 'Save anyway' : (editing ? 'Save changes' : 'Add booking')) : null,
     // An admin deletes from the court screen; a booker has only this one.
     editing && !state.admin ? h('div', { class: 'section', style: 'margin-top:12px' },
       h('button', { class: 'row danger', onclick: (event) => remove(event.currentTarget) },
-        '🗑 Cancel this booking')) : null,
+        icon('trash'), 'Cancel this booking')) : null,
   ];
 }
 
@@ -772,7 +1264,7 @@ function balanceCard(balance, subject, owner) {
       : [`${subject} ${you ? 'are' : 'is'} all settled`, 'settled'];
   return h('div', { class: `card ${tone}` },
     h('div', { class: 'big' }, money(balance)),
-    h('div', { class: 'what' }, what));
+    h('div', null, h('span', { class: 'what' }, tone === 'owes' ? null : icon('check', 'sm'), what)));
 }
 
 function amountCell(cents) {
@@ -793,11 +1285,15 @@ function history(story, { undo = null } = {}) {
       story.earlier.cents ? amountCell(story.earlier.cents) : null));
   }
   for (const line of story.lines) {
+    // The label is the chat's, word for word. Its first part says what the
+    // line is and leads; the rest (day, time, the sum) reads as detail under it.
+    const [what, ...rest] = line.label.split(' · ');
+    // Courts and /debt charges already name their day.
+    const detail = (line.label.includes(line.date) ? rest : [...rest, line.date]).join(' · ');
     rows.push(h('div', { class: 'row' },
       h('div', { class: 'main' },
-        h('div', { class: 'wrap' }, line.label),
-        // Courts and /debt charges already name their day.
-        line.label.includes(line.date) ? null : h('div', { class: 'meta' }, line.date)),
+        h('div', { class: 'wrap' }, what),
+        detail ? h('div', { class: 'meta multi' }, detail) : null),
       amountCell(line.cents),
       undo && line.undoable ? h('button', {
         class: 'icon-btn', 'aria-label': `Undo ${line.label}`,
@@ -824,11 +1320,12 @@ function tab() {
         ? h('div', { class: 'section' }, people.map((entry) => h('button', {
           class: 'row', onclick: () => openPerson(entry.slug),
         },
-        h('div', { class: 'main' }, h('div', null, entry.name)),
-        h('span', { class: entry.balance < 0 ? 'amount credit' : 'amount' },
+        avatar(entry.name),
+        h('div', { class: 'main' }, h('div', { class: 'wrap' }, entry.name)),
+        h('span', { class: entry.balance < 0 ? 'amount credit' : entry.balance > 0 ? 'amount' : 'amount none' },
           entry.balance > 0 ? `owes ${money(entry.balance)}`
             : entry.balance < 0 ? `${money(entry.balance)} credit` : 'settled'),
-        h('span', { class: 'chev', 'aria-hidden': 'true' }, '›'))))
+        icon('chev'))))
         : h('div', { class: 'section' }, h('div', { class: 'row meta' }, 'Nobody owes anything.')),
     ] : null,
   ];
@@ -850,14 +1347,15 @@ function person() {
         h('label', { for: 'amount' }, 'Amount ($)'),
         h('input', {
           id: 'amount', type: 'text', inputMode: 'decimal', value: amount, placeholder: '0.00',
-          autocomplete: 'off', oninput: (event) => { state.amount = event.target.value; },
+          autocomplete: 'off', enterKeyHint: 'done', oninput: (event) => { state.amount = event.target.value; },
         })),
       p.balance > 0 && amount !== wholeBalance(p) ? h('button', {
         class: 'row link', onclick: () => { state.amount = wholeBalance(p); render(); },
       }, `Use the whole balance · ${money(p.balance)}`) : null),
     h('div', { class: 'note' }, 'Less than they owe leaves the rest on their tab; more leaves '
       + 'them in credit. They are sent a receipt.'),
-    h('button', { class: 'primary', onclick: (event) => pay(event.currentTarget) }, '💵 Record payment'),
+    h('button', { class: 'primary', onclick: (event) => pay(event.currentTarget) },
+      icon('cash'), 'Record payment'),
     h('div', { class: 'label' }, 'History'),
     history(p, { undo: undoLine }),
     h('div', { class: 'note' }, 'Payments and /debt entries can be undone for a week.'),
@@ -976,15 +1474,21 @@ async function act(button, action, body = {}) {
 
 // Join or Leave from the list. The reply is the list again, so the row shows
 // the slot exactly as the server now holds it.
-async function moveSlot(button, court, action) {
-  const result = await run(button, () => api('POST', `court/${court.id}/${action}`));
+async function moveSlot(button, court, action, token) {
+  const result = await run(button, () => api('POST', `court/${court.id}/${action}`,
+    action === 'undo' ? { token } : {}));
   if (!result || blockedBy(result)) return;
   toast(result.message, result.ok ? 'success' : 'error');
+  if (result.ok) state.slotReceipt = { message: result.message, court, undo: result.undo };
+  else if (action === 'undo' && ['undo-expired', 'started', 'gone'].includes(result.status)) {
+    delete state.slotReceipt;
+  }
   if (result.courts) {
     state.data = result;
     roots.list = result;
-    render(true);
   }
+  render(!result.ok);
+  if (result.refreshRequired) refresh();
 }
 
 async function remove(button) {
@@ -1053,16 +1557,37 @@ async function save(button, force) {
 // ---- Start. A link can name one court with "_b<id>" after the group.
 async function start() {
   trail = [];
-  state = { screen: 'loading' };
+  // The preview stands in for a screenshot link with "?screenshots" (the list)
+  // or "?screenshots=1" (one court's).
+  const query = new URLSearchParams(location.search);
+  const startParam = (inTelegram && tg.initDataUnsafe.start_param)
+    || (preview && query.has('screenshots')
+      ? `_screenshots${query.get('screenshots') ? `_${query.get('screenshots')}` : ''}` : '');
+  const shape = /_screenshots_\d+$/.test(startParam) ? 'photo'
+    : /_screenshots$/.test(startParam) ? 'shots'
+      : /_tab$/.test(startParam) || query.has('tab') ? 'tab' : 'list';
+  state = { screen: 'loading', shape };
   render();
   if (!inTelegram && !preview) {
-    go('blocked', { message: 'Open this from the 🙋 Join button on the pinned court board.' }, false);
+    go('blocked', { message: 'Open this from the 🎾 Courts button on the pinned court board.' }, false);
     return;
   }
-  const startParam = (inTelegram && tg.initDataUnsafe.start_param) || '';
   const courtId = (startParam.match(/_b(\d+)$/) || [])[1];
-  // The pinned tab's button opens on the tab; everything else on the courts.
-  if (/_tab$/.test(startParam) || new URLSearchParams(location.search).has('tab')) {
+  if (/_screenshots(?:_\d+)?$/.test(startParam)) {
+    const loaded = await loadRoot('screenshots', 'screenshots', false);
+    window.earlyFetch = null;
+    if (!loaded) return;
+    const requested = startParam.match(/_screenshots_(\d+)$/);
+    const entries = state.data.entries;
+    const entry = requested ? entries.find(item => item.id === Number(requested[1]))
+      : entries.length === 1 ? entries[0] : null;
+    if (entry) {
+      pendingProof = { entry, screen: state };
+      await openWhenVisible();
+    } else if (requested) toast('This screenshot is no longer available to you.', 'error');
+    return;
+  }
+  if (/_tab$/.test(startParam) || query.has('tab')) {
     await loadTab(false);
     window.earlyFetch = null;
     return;
@@ -1097,7 +1622,7 @@ function previewApi(method, path, body) {
       return { id: nextRow++, slug, name: player.name, heads };
     };
     sample = {
-      players, seat, nextId: 4,
+      players, seat, nextId: 4, undos: new Map(), nextUndo: 1,
       courts: [
         { id: 1, court: 'Court 4', date: 'Tue 28 Oct', time: '8–9pm', capacity: 3, free: false, started: false, bookedBy: '@nicholaswan',
           edit: { date: '2026-10-28', start: '20:00', end: '21:00', court: '4' },
@@ -1120,6 +1645,8 @@ function previewApi(method, path, body) {
     return {
       id: c.id, court: c.court, date: c.date, time: c.time, heads: heads(c.roster), capacity: c.capacity,
       free: c.free, started: c.started, mine, booker: c.bookedBy === me, edit: c.edit,
+      // The sample organiser is @nicholaswan, so only other bookers are named.
+      bookedBy: c.bookedBy === '@nicholaswan' ? null : c.bookedBy,
       stamp: { startsAt: 0, endsAt: 0, court: c.edit.court },
       players: admin || mine
         ? c.roster.map(({ id, name, heads: count }) => ({ id, name, heads: count })) : [],
@@ -1148,17 +1675,41 @@ function previewApi(method, path, body) {
     return reply(listing());
   }
   if (path.startsWith('tab')) return previewTab(method, path, body, admin, reply);
+  if (path.startsWith('screenshots')) return previewShots(path, admin, me, reply);
   const match = path.match(/^court\/(\d+)(?:\/(\w+))?$/);
   const c = match && sample.courts.find((entry) => entry.id === Number(match[1]));
-  if (c && (match[2] === 'join' || match[2] === 'leave')) {
+  if (c && ['join', 'leave', 'undo'].includes(match[2])) {
     const mine = c.roster.find((player) => player.slug === me);
+    const action = match[2];
+    if (action === 'undo') {
+      const saved = sample.undos.get(body.token);
+      if (!saved || saved.courtId !== c.id || c.started
+        || JSON.stringify(mine || null) !== JSON.stringify(saved.after)) {
+        return reply({ ...listing(), ok: false, status: 'undo-expired',
+          message: 'That Undo is no longer available. Open Courts to check your slot.' });
+      }
+      const others = c.roster.filter((player) => player !== mine);
+      if (heads(others) + (saved.before?.heads || 0) > c.capacity) {
+        return reply({ ...listing(), ok: false, status: 'full', message: 'That court is full.' });
+      }
+      c.roster = saved.before ? [...others, saved.before] : others;
+      sample.undos.delete(body.token);
+      return reply({ ...listing(), undo: null, message: saved.before ? 'You are in.' : 'You are out. Your slot is free again.' });
+    }
+    const remember = (before, after) => {
+      for (const [token, saved] of sample.undos) if (saved.courtId === c.id) sample.undos.delete(token);
+      const token = `preview${sample.nextUndo++}`;
+      sample.undos.set(token, { courtId: c.id, before, after });
+      return token;
+    };
     if (match[2] === 'join' && !mine && heads(c.roster) < c.capacity) {
-      c.roster.push(sample.seat(me));
-      return reply({ ...listing(), message: 'You are in.' });
+      const seated = sample.seat(me);
+      c.roster.push(seated);
+      return reply({ ...listing(), undo: remember(null, { ...seated }), message: 'You are in.' });
     }
     if (match[2] === 'leave' && mine) {
       c.roster = c.roster.filter((player) => player !== mine);
-      return reply({ ...listing(), message: 'You are out. Your slot is free again.' });
+      return reply({ ...listing(), undo: remember({ ...mine }, null), message: 'You are out. Your slot is free again.' });
     }
     return reply({ ...listing(), ok: false, message: 'That court is full. A group admin can open another slot.' });
   }
@@ -1221,6 +1772,52 @@ function previewApi(method, path, body) {
     return reply({ ...listing(), message: 'Booking cancelled' });
   }
   return reply({ ok: false, message: 'Not found.' });
+}
+
+// Sample screenshots: one per court the viewer may open, each a drawn
+// stand-in for a booking screenshot. Nothing on it is a real receipt.
+function previewShots(path, admin, me, reply) {
+  const shown = sample.courts.filter((c) => admin || c.bookedBy === me);
+  const clock = (start) => {
+    const [hours, minutes] = start.split(':');
+    return `${hours % 12 || 12}:${minutes} ${hours < 12 ? 'am' : 'pm'}`;
+  };
+  const one = path.match(/^screenshots\/(\d+)$/);
+  if (!one) {
+    return reply({ ok: true,
+      entries: shown.map((c) => ({ id: c.id, label: `${c.court} · ${c.date} · ${clock(c.edit.start)}` })) });
+  }
+  const c = shown.find((entry) => entry.id === Number(one[1]));
+  if (!c) return reply({ ok: false, status: 404, message: 'Screenshot unavailable.' });
+  const canvas = document.createElement('canvas');
+  canvas.width = 1080;
+  canvas.height = 1240;
+  const pen = canvas.getContext('2d');
+  pen.fillStyle = '#ffffff';
+  pen.fillRect(0, 0, canvas.width, canvas.height);
+  const line = (text, y, size, colour = '#1c1c1e', weight = 400) => {
+    pen.font = `${weight} ${size}px system-ui, sans-serif`;
+    pen.fillStyle = colour;
+    pen.fillText(text, 72, y);
+  };
+  const rule = (y) => { pen.fillStyle = '#e3e3e8'; pen.fillRect(72, y, 936, 3); };
+  line('Sample screenshot for the preview', 110, 34, '#8a8a8e');
+  line('Booking confirmed', 230, 68, '#1b7f45', 700);
+  rule(290);
+  line('Squash centre', 380, 34, '#8a8a8e');
+  line(c.court, 450, 52, undefined, 600);
+  line(`${c.date} · ${c.time}`, 530, 46);
+  rule(600);
+  line('Booked by', 690, 34, '#8a8a8e');
+  line(c.bookedBy, 760, 46);
+  rule(830);
+  line('Payment', 920, 34, '#8a8a8e');
+  line('Squash court', 990, 46);
+  line(c.free ? 'No charge' : '$6.00 paid', 1070, 46, undefined, 600);
+  line('Reference SAMPLE-0000', 1170, 34, '#8a8a8e');
+  return new Promise((resolve) => canvas.toBlob((blob) => resolve({
+    status: 200, ok: true, blob, remaining: 2 * 60 * 60 * 1000,
+  }), 'image/jpeg', 0.85));
 }
 
 // The tab's sample ledger: Alice owes for two courts, Jarhead paid part of his.

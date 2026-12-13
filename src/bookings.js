@@ -1,14 +1,14 @@
 import {
-  chatRosters, clearRoster, defaultCapacity, DEFAULT_CAPACITY, identity, isChatAdmin,
+  chatRole, chatRosters, clearRoster, defaultCapacity, DEFAULT_CAPACITY, identity, isChatAdmin,
   isHouseholdPlayer, knownPlayers, matchesPlayer, MAX_CAPACITY, openBooking, ownerIdentity,
-  ownerName, ownerRow, rosterFor, seedRoster,
+  ownerName, ownerRow, rosterFor, initialSeats,
 } from './players.js';
 import {
   compactTimeRange, courtName, playerHeads, playerTags, rosterHeads, shortClock,
   shortCourtName, shortDate,
 } from './format.js';
 export { formatCountdown } from './format.js';
-import { allowedChats, boardChats, dataChatId, reachableChat, sharingData } from './scope.js';
+import { DIRECT_MESSAGE, SCREENSHOT_VIEW, allowedChats, boardChats, dataChatId, reachableChat, sharingData } from './scope.js';
 import {
   getTimezone, pinnedIds, tabNoticeFallbackDay, tabNoticeThresholdCents, updatePinnedMessage,
 } from './settings.js';
@@ -17,6 +17,11 @@ import { dateFormatter, formatDate, formatTime, localParts, zonedEpoch } from '.
 import { queuePinnedRefresh } from './refresh-queue.js';
 import { serializedRedraw } from './redraw-queue.js';
 import { miniAppLink } from './miniapp-link.js';
+import { retryPrivateNotices } from './private-notices.js';
+import {
+  actorRevisionStatement, currentPanelMove, privateNoticeActorKey, queuePrivateNotice,
+  recoverRosterNoticeBurst, rosterNoticeId,
+} from './private-notices.js';
 import { maintainAnnouncements, syncAnnouncements } from './announcements.js';
 import {
   DELETE_SETTLED, deleteEphemeralMessage, deleteMessage, editMessage, editReplyMarkup, escapeHtml,
@@ -111,16 +116,19 @@ export async function findBookingConflicts(
 }
 
 // The booker's receipt stays private; availability has its own group message.
-async function confirmToBooker(env, chatId, bookingId, booking, capacity, from, callbackQueryId) {
+async function confirmToBooker(env, chatId, bookingId, booking, capacity, from, {
+  callbackQueryId, hasScreenshot, screenshotNote,
+}) {
   if (!from || !from.id) return;
   const tz = await getTimezone(env, chatId);
   const startsAt = booking.startsAt ?? booking.starts_at;
   const roster = await rosterFor(env, bookingId);
   // If OK is never tapped it still clears itself at the end of the day, and a
   // receipt Telegram could not keep private is removed rather than left up.
-  await sendPrivately(env, chatId, receiptHtml(booking, roster, capacity, tz),
-    from.id, endOfLocalDay(startsAt, tz),
-    { callbackQueryId, replyMarkup: receiptMarkup(bookingId) }
+  const html = receiptHtml(booking, roster, capacity, tz);
+  const note = screenshotNote ? `\n${escapeHtml(screenshotNote)}` : '';
+  await sendPrivately(env, chatId, html + note, from.id, endOfLocalDay(startsAt, tz),
+    { callbackQueryId, replyMarkup: receiptMarkup(env, chatId, bookingId, hasScreenshot) }
   );
 }
 
@@ -138,17 +146,26 @@ function receiptHtml(booking, roster, capacity, tz) {
     `👥 ${playerTags(roster)} · ${slotsLabel(roster, capacity)}`;
 }
 
-// Whoever booked a court may cancel it, but without the Mini App nothing they
-// could see led there: Manage is for admins, the court list only joins and
-// leaves, and /cancel wants an id no message ever showed. The receipt is the
-// one message every booker has, so it carries the way out. The trailing :r
-// marks the confirmation as opened from a receipt, so its Keep button can put
-// the receipt back instead of opening Manage, which a member is refused.
-function receiptMarkup(bookingId) {
-  return { inline_keyboard: [[
-    OK_MARKUP.inline_keyboard[0][0],
-    { text: '🗑 Cancel booking', callback_data: `sb:delete:${bookingId}:r` },
-  ]] };
+// Older rows hold Telegram file IDs. Only this marker refers to a stored crop.
+const CROP_REFERENCE = 'crop:v1';
+
+export function screenshotButton(env, chatId, bookingId, text = '📎 View screenshot') {
+  const url = miniAppLink(env, chatId, bookingId ? `screenshots_${bookingId}` : 'screenshots');
+  return url ? { text, url } : {
+    text, callback_data: bookingId ? `sb:screenshot:${bookingId}` : 'sb:screenshots',
+  };
+}
+
+function hasScreenshotInChat(booking, chatId) {
+  return booking.screenshot_file_id === CROP_REFERENCE && booking.screenshot_chat_id === chatId;
+}
+
+// The :r suffix returns Keep booking to the booker's own receipt.
+function receiptMarkup(env, chatId, bookingId, hasScreenshot) {
+  const rows = [[OK_MARKUP.inline_keyboard[0][0],
+    { text: '🗑 Cancel booking', callback_data: `sb:delete:${bookingId}:r` }]];
+  if (hasScreenshot) rows.push([screenshotButton(env, chatId, bookingId)]);
+  return { inline_keyboard: rows };
 }
 
 // The receipt drawn again, for Keep booking on a cancel opened from it.
@@ -157,7 +174,7 @@ export async function receiptView(env, chatId, bookingId) {
   if (!booking) return null;
   return {
     html: receiptHtml(booking, roster, booking.capacity || DEFAULT_CAPACITY, tz),
-    replyMarkup: receiptMarkup(booking.id),
+    replyMarkup: receiptMarkup(env, chatId, booking.id, hasScreenshotInChat(booking, chatId)),
   };
 }
 
@@ -165,7 +182,7 @@ export async function addBooking(
   env, chatId, parsed, from, sourceText = null,
   {
     allowConflict = false, callbackQueryId = null, bookedFor = null, free = false, companions = {},
-    receipt = true, defer = null,
+    receipt = true, defer = null, screenshot = null, screenshotNote = '',
   } = {}
 ) {
   const now = Date.now();
@@ -175,12 +192,15 @@ export async function addBooking(
   const preReminderSent = parsed.skipPreReminder || preReminderAt <= now ? 1 : 0;
   const reminderSent = parsed.reminderAt <= now ? 1 : 0;
   const capacity = defaultCapacity(env);
-  const result = await env.DB.prepare(
+  // Bind the children to this unique attempt. A conflict produces no booking
+  // and therefore no dependent inserts, even with an identical existing court.
+  const creationToken = crypto.randomUUID();
+  const create = env.DB.prepare(
     `INSERT INTO bookings
       (chat_id, court, starts_at, ends_at, reminder_at, reminder_sent, pre_reminder_at,
        pre_reminder_sent, capacity, created_by_user_id, created_by_name, source_text, created_at,
-       free)
-     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       free, screenshot_file_id, screenshot_kind, screenshot_chat_id, creation_token)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
      WHERE ? = 1 OR NOT EXISTS (
        SELECT 1 FROM bookings
        WHERE chat_id = ? AND LOWER(TRIM(court)) = LOWER(TRIM(?))
@@ -195,43 +215,35 @@ export async function addBooking(
     // name the bot does not know carries no id, so only admins can cancel.
     bookedFor ? bookedFor.userId || null : from && from.id || null,
     bookedFor ? bookedFor.name : actorName(from), sourceText, now, free ? 1 : 0,
-    allowConflict ? 1 : 0,
+    screenshot ? CROP_REFERENCE : null, screenshot ? 'photo' : null, screenshot ? chatId : null,
+    creationToken, allowConflict ? 1 : 0,
     dataChatId(env, chatId), parsed.court, parsed.endsAt, parsed.startsAt
-  ).run();
+  );
+  const statements = [create, env.DB.prepare(
+    `INSERT INTO booking_audit (booking_id,chat_id,action,actor_user_id,actor_name,source_text,
+       before_json,after_json,created_at)
+     SELECT id,chat_id,'added',?,?,?,NULL,?,? FROM bookings WHERE creation_token = ?`
+  ).bind(from?.id || null, actorName(from), sourceText || null,
+    JSON.stringify(bookingSnapshot(parsed)), now, creationToken)];
+  for (const player of initialSeats(env, from, capacity, bookedFor, companions)) {
+    statements.push(env.DB.prepare(
+      `INSERT INTO booking_players (booking_id,chat_id,user_id,slug,name,added_by_user_id,heads,created_at)
+       SELECT id,?,?,?,?,?,?,? FROM bookings WHERE creation_token = ?`
+    ).bind(chatId, player.userId || null, player.slug, player.name, from?.id || null,
+      player.heads || 1, now, creationToken));
+  }
+  if (screenshot) statements.push(env.DB.prepare(
+    'INSERT INTO booking_screenshot_crops (booking_id, jpeg) SELECT id, ? FROM bookings WHERE creation_token = ?'
+  ).bind(new Uint8Array(screenshot), creationToken));
+  // D1 batches are transactional. No concurrent Join can observe an empty
+  // intermediate court, and a failed crop or audit rolls back the entire write.
+  const [result] = typeof env.DB.batch === 'function'
+    ? await env.DB.batch(statements)
+    : await Promise.all(statements.map(statement => statement.run()));
   if (!result.meta.changes) {
     throw new BookingConflictError(await findBookingConflicts(env, chatId, parsed));
   }
   const bookingId = result.meta.last_row_id;
-  try {
-    // Independent rows, so one round trip for both. Both are let finish
-    // before a failure is acted on, so the compensation below never runs
-    // while the other insert is still on its way.
-    const written = await Promise.allSettled([
-      recordAudit(env, bookingId, chatId, 'added', from, sourceText, null, parsed),
-      seedRoster(env, chatId, bookingId, from, capacity, bookedFor, companions),
-    ]);
-    const failed = written.find((outcome) => outcome.status === 'rejected');
-    if (failed) throw failed.reason;
-  } catch (error) {
-    // The booking insert has already committed. Compensate all of its internal
-    // rows so a transient audit/roster failure cannot leave a half-booking.
-    const cleanup = [
-      env.DB.prepare('DELETE FROM booking_players WHERE booking_id = ?').bind(bookingId),
-      env.DB.prepare("DELETE FROM booking_audit WHERE booking_id = ? AND action = 'added'").bind(bookingId),
-      env.DB.prepare('DELETE FROM bookings WHERE id = ? AND chat_id = ?')
-        .bind(bookingId, dataChatId(env, chatId)),
-    ];
-    for (const statement of cleanup) {
-      try {
-        await statement.run();
-      } catch (cleanupError) {
-        // Keep going: an unavailable audit table, for example, must not prevent
-        // the booking itself from being removed by the final statement.
-        console.log(`Compensation for booking ${bookingId} failed: ${cleanupError.stack || cleanupError}`);
-      }
-    }
-    throw error;
-  }
   // The board and the receipt are independent, so they go out together, and
   // each failure stays its own: the booking is committed, so reporting the
   // whole operation as failed would invite a duplicate retry, and
@@ -246,7 +258,9 @@ export async function addBooking(
       console.log(`Board refresh after adding booking ${bookingId} failed: ${error.stack || error}`);
     }),
     !bookedFor && receipt
-      ? confirmToBooker(env, chatId, bookingId, parsed, capacity, from, callbackQueryId)
+      ? confirmToBooker(env, chatId, bookingId, parsed, capacity, from, {
+          callbackQueryId, hasScreenshot: Boolean(screenshot), screenshotNote,
+        })
         .catch((error) => {
           console.log(`Receipt for booking ${bookingId} failed: ${error.stack || error}`);
         })
@@ -302,6 +316,7 @@ export async function updateBooking(
   const updateStatement = env.DB.prepare(
     `UPDATE bookings SET
        court = ?, starts_at = ?, ends_at = ?, reminder_at = ?,
+       screenshot_file_id = NULL, screenshot_kind = NULL, screenshot_chat_id = NULL,
        reminder_sent = ?, pre_reminder_at = ?, pre_reminder_sent = ?
      WHERE id = ? AND chat_id = ? AND ends_at > ?
        AND court = ? AND starts_at = ? AND ends_at = ? AND (
@@ -335,11 +350,19 @@ export async function updateBooking(
     id, id, dataChatId(env, chatId), String(parsed.court),
     parsed.startsAt, parsed.endsAt, parsed.reminderAt
   );
+  // Detach old-time reminders in the move transaction, before another Worker
+  // can publish the new generation. The key guard also protects the fallback
+  // path from detaching a newly published reminder.
+  const unlinkReminders = env.DB.prepare(
+    `UPDATE sent_messages SET booking_id = NULL WHERE booking_id = ?
+     AND reminder_head IS NOT NULL AND reminder_key IS NOT (SELECT ${reminderSqlKey('b')} FROM bookings b WHERE b.id = ?)`
+  ).bind(id, id);
   let result;
   if (typeof env.DB.batch === 'function') {
     const outcomes = await env.DB.batch([
       updateStatement,
       resetReminders,
+      unlinkReminders,
       auditStatement(env, id, chatId, 'edited', from, sourceText, before, parsed,
         { requireState: parsed }),
     ]);
@@ -362,14 +385,9 @@ export async function updateBooking(
   // to hand them back or everyone already told hears nothing about the new one.
   if (typeof env.DB.batch !== 'function') {
     await resetReminders.run();
+    await unlinkReminders.run();
     await recordAudit(env, id, chatId, 'edited', from, sourceText, before, parsed);
   }
-  // A reminder already out names the old time, and the moved court gets its own.
-  // It stays in the group until it expires, but stops following the roster, so
-  // nobody joining the new time is drawn onto a message about the old one.
-  await env.DB.prepare('UPDATE sent_messages SET booking_id = NULL WHERE booking_id = ?')
-    .bind(id).run()
-    .catch((error) => console.log(`Reminder unlink for ${id} failed: ${error.stack || error}`));
   // A moved court is news to everyone on it: the re-armed reminders would say
   // so eventually, but not before somebody plans their evening around the old
   // time. Old details ride along so the change reads as a change.
@@ -514,13 +532,15 @@ const MAX_JOIN_BUTTONS = 12;
 // The comma Intl puts after the weekday is dropped: these read alongside “·”
 // separators, and on a phone every character counts against wrapping.
 
-// Who booked a court, for the board. The organiser books most of them, so
-// naming them on every row would be noise that buries the one row that is
-// news: a court somebody else took the trouble to book. Their name is left
-// off; anyone else's is shown. The id is the match where it is known, since
-// a handle can change hands; the handle is the fallback for a row written
-// before ids were kept, or a booker recorded by name alone.
-function bookedByLine(owner, booking) {
+// Who booked a court, for the Mini App's court list. The organiser books most
+// of them, so naming them on every row would be noise that buries the one row
+// that is news: a court somebody else took the trouble to book. Their name is
+// left off; anyone else's is given. The id is the match where it is known,
+// since a handle can change hands; the handle is the fallback for a row
+// written before ids were kept, or a booker recorded by name alone.
+// This used to be a second line under the court on the pinned schedule. It
+// lives in the app now, so the pin stays one line a court.
+function otherBooker(owner, booking) {
   if (!booking.created_by_name) return null;
   if (owner) {
     if (owner.userId && booking.created_by_user_id
@@ -528,7 +548,7 @@ function bookedByLine(owner, booking) {
     const name = String(booking.created_by_name).toLowerCase();
     if (name === owner.slug || name === owner.name.toLowerCase()) return null;
   }
-  return `↳ <i>booked by ${escapeHtml(booking.created_by_name)}</i>`;
+  return booking.created_by_name;
 }
 
 // The board stays about who is playing. Money lives on the tab.
@@ -542,23 +562,18 @@ function slotsLabel(roster, capacity) {
   return `${free} slot${free === 1 ? '' : 's'} · ${heads}/${capacity}`;
 }
 
-// One row, whatever the board holds. Which court you want is asked behind 🙋
-// Join, where the list is private and can offer Join or Leave per court — a row
-// per booking made the pinned message noisy and still could not say which.
-// One button. Everything else — adding, managing, and the fuller picture an
-// admin needs — lives behind it, in a panel that is private and so can differ
-// per person, which a keyboard on a shared pinned message never can.
+// Both the Mini App and the callback verify access in the upload group.
 function boardButtons(env, chatId, bookings) {
   if (!bookings.length) return { inline_keyboard: [] };
-  // With the Mini App registered, its button replaces the private list: the
-  // list can only arrive at the bottom of the chat, which from the pinned
-  // board is the far end of it, while the app opens over the chat wherever
-  // the tapper is. Admins manage from inside it, and the label says nothing
-  // about managing: every member sees this one button, and one that read
-  // "Manage" looked like a right they had been given.
   const app = miniAppLink(env, chatId);
-  if (app) return { inline_keyboard: [[{ text: '🎾 Courts', url: app }]] };
-  return { inline_keyboard: [[{ text: '🙋 Join', callback_data: 'sb:join' }]] };
+  const rows = [[app ? { text: '🎾 Courts', url: app } : { text: '🙋 Join', callback_data: 'sb:join' }]];
+  const attached = bookings.filter(booking => hasScreenshotInChat(booking, chatId));
+  if (attached.length === 1) {
+    rows[0].push(screenshotButton(env, chatId, attached[0].id, '📎 Screenshot'));
+  } else if (attached.length > 1) {
+    rows[0].push(screenshotButton(env, chatId, null, '📎 Screenshots'));
+  }
+  return { inline_keyboard: rows };
 }
 
 // A court's name on a button: as short as it can stay unambiguous, since a
@@ -625,6 +640,9 @@ export async function joinPickerView(env, chatId, from, isAdmin = false, now = D
     }
     rows.push([{ text: '⚙️ Manage bookings', callback_data: 'sb:manage' }]);
   }
+  if (bookings.some((booking) => canListScreenshot(booking, chatId, from, isAdmin))) {
+    rows.push([screenshotButton(env, chatId, null, '📎 Booking screenshots')]);
+  }
   rows.push([{ text: '➕ Add booking', callback_data: 'sb:add' }]);
   rows.push([{ text: '✕ Close', callback_data: 'sb:close' }]);
 
@@ -658,7 +676,12 @@ async function renderBoard(env, chatId, now, { pinned = false } = {}) {
     // own try: one sibling's blip must not fail every board.
     pinned ? Promise.all(boardChats(env, chatId).map((chat) => pinnedIds(env, chat).catch(() => undefined))) : null,
   ]);
-  if (!bookings.length) return { html: null, bookings, settings };
+  // Shared courts have different attachments in each group.
+  return { bookings, settings, htmlFor: chat => scheduleHtml(env, chat, bookings, rosters, tz, now) };
+}
+
+function scheduleHtml(env, chatId, bookings, rosters, tz, now) {
+  if (!bookings.length) return null;
 
   // A schedule: one line per court, and nothing to act on. It sat beside the
   // "next available court" message looking like a copy of it — same emoji,
@@ -666,25 +689,25 @@ async function renderBoard(env, chatId, now, { pinned = false } = {}) {
   // booked and leaves "join this one" to that message, which names who is on
   // it. Every court is listed, full ones included: the board is the answer to
   // "what is booked", and a court missing from it reads as a court nobody
-  // took. A full one is struck through so the open slots pop at a glance. A
-  // court booked by somebody other than the organiser says whose it is.
-  const lines = ['📌 <b>Court schedule</b>', ''];
-  const owner = ownerIdentity(env);
+  // took. The open slots are what is bold, so the courts with room pop at a
+  // glance; a full one stays plain, since struck through it read as cancelled.
+  // Who booked a court is in the Mini App's list, not here.
+  // The heading is short because Telegram's pinned bar shows the message as
+  // one cut-off line: every character of title is one less of the next court.
+  const lines = ['📌 <b>Courts</b>', ''];
   for (const booking of bookings) {
     const roster = rosters.get(booking.id) || [];
     const free = Math.max(0, (booking.capacity || DEFAULT_CAPACITY) - rosterHeads(roster));
     // Its roster is locked once it starts, so a court in play has no slots
     // left to offer, whatever the count says.
     const state = booking.starts_at <= now ? 'playing now'
-      : free ? `${free} slot${free === 1 ? '' : 's'}` : 'full';
-    const line = `${scheduleDay(booking.starts_at, tz, now)} · `
+      : free ? `<b>${free} slot${free === 1 ? '' : 's'}</b>` : 'full';
+    const clip = hasScreenshotInChat(booking, chatId) ? ' 📎' : '';
+    lines.push(`${scheduleDay(booking.starts_at, tz, now)} · `
       + `${compactTimeRange(booking.starts_at, booking.ends_at, tz)} · `
-      + `<b>${escapeHtml(shortCourtName(booking))}</b> · ${state}`;
-    lines.push(state === 'full' ? `<s>${line}</s>` : line);
-    const bookedBy = bookedByLine(owner, booking);
-    if (bookedBy) lines.push(bookedBy);
+      + `${escapeHtml(shortCourtName(booking))} · ${state}${clip}`);
   }
-  return { html: lines.join('\n'), bookings, settings };
+  return lines.join('\n');
 }
 
 // "Today" and "Tomorrow" where they apply, the date otherwise. The board is
@@ -696,7 +719,7 @@ function scheduleDay(epochMs, tz, now) {
 }
 
 export async function boardHtml(env, chatId, now = Date.now()) {
-  return (await renderBoard(env, chatId, now)).html;
+  return (await renderBoard(env, chatId, now)).htmlFor(chatId);
 }
 
 // Every group sharing these bookings gets the same pinned board. A sibling
@@ -728,13 +751,14 @@ async function drawBoard(env, chatId, now) {
     // after an empty spell — lands above the announcement rather than below
     // it. Announcement errors are retried by maintenance and do not block the
     // board, and a failed board still lets the announcement move on.
+    const html = board.htmlFor(chat);
     const setting = board.settings ? board.settings[index] : undefined;
     let outcome;
     let replyMarkup = null;
     try {
-      replyMarkup = board.html ? boardButtons(env, chat, board.bookings) : null;
+      replyMarkup = html ? boardButtons(env, chat, board.bookings) : null;
       const id = await updatePinnedMessage(
-        env, chat, 'board_message_id', board.html, replyMarkup, 'court board',
+        env, chat, 'board_message_id', html, replyMarkup, 'court board',
         setting === undefined ? {} : { existing: setting }
       );
       outcome = { chat, id };
@@ -748,8 +772,8 @@ async function drawBoard(env, chatId, now) {
       board_message_id: outcome.error ? setting?.board_message_id ?? null : outcome.id,
       tab_message_id: setting?.tab_message_id ?? null,
     };
-    const drawn = board.html && !outcome.error
-      ? { column: 'board_message_id', html: board.html, replyMarkup } : undefined;
+    const drawn = html && !outcome.error
+      ? { column: 'board_message_id', html, replyMarkup } : undefined;
     try { await syncAnnouncements(env, chat, now, { pinned: known, drawn }); }
     catch (error) { console.log(`Announcement refresh failed: ${error.message || error}`); }
     return outcome;
@@ -796,7 +820,7 @@ export async function managerView(env, chatId, now = Date.now()) {
     activeBookings(env, chatId, now), getTimezone(env, chatId),
   ]);
   const rows = bookings.map((booking) => [{
-    text: `✏️ ${bookingLabel(booking, tz)}`,
+    text: `${hasScreenshotInChat(booking, chatId) ? '📎' : '✏️'} ${bookingLabel(booking, tz)}`,
     callback_data: `sb:pick:${booking.id}`,
   }]);
   rows.push([{ text: '➕ Add booking', callback_data: 'sb:add' }]);
@@ -806,6 +830,44 @@ export async function managerView(env, chatId, now = Date.now()) {
       : `${MANAGER_HEADER}\n\nNothing booked yet.`,
     replyMarkup: { inline_keyboard: rows },
   };
+}
+
+function canListScreenshot(booking, chatId, from, admin) {
+  return hasScreenshotInChat(booking, chatId) && (admin || booking.created_by_user_id === from?.id);
+}
+
+export async function screenshotEntries(env, chatId, from, now = Date.now(), verifiedAdmin = null) {
+  const [bookings, tz, admin] = await Promise.all([
+    activeBookings(env, chatId, now), getTimezone(env, chatId),
+    verifiedAdmin ?? chatRole(env, chatId, from, { maxAgeMs: 0 }).then(role => role === 'admin'),
+  ]);
+  return bookings.filter(booking => canListScreenshot(booking, chatId, from, admin))
+    .map(booking => ({ id: booking.id, label: bookingLabel(booking, tz) }));
+}
+
+export async function screenshotListView(env, chatId, from, now = Date.now()) {
+  const entries = await screenshotEntries(env, chatId, from, now);
+  const rows = entries.map(entry => [screenshotButton(env, chatId, entry.id, `📎 ${entry.label}`)]);
+  return {
+    html: rows.length ? '📎 <b>Booking screenshots</b>' : 'No upcoming booking screenshots are available to you here.',
+    replyMarkup: { inline_keyboard: [...rows, [CLOSE_BUTTON]] },
+  };
+}
+
+export async function bookingScreenshot(env, chatId, bookingId, from, {
+  verifiedAdmin = null, includeImage = true,
+} = {}) {
+  const role = verifiedAdmin == null ? await chatRole(env, chatId, from, { maxAgeMs: 0 })
+    : verifiedAdmin ? 'admin' : 'member';
+  if (role !== 'admin' && role !== 'member') return null;
+  // Check ownership and expiry in the same read as the image. Old Telegram
+  // buttons only need to verify the crop exists to issue a Mini App link.
+  return env.DB.prepare(
+    `SELECT b.id, b.ends_at${includeImage ? ', c.jpeg' : ''}
+     FROM booking_screenshot_crops c JOIN bookings b ON b.id = c.booking_id
+     WHERE b.id = ? AND b.chat_id = ? AND b.screenshot_chat_id = ? AND b.ends_at > ?
+       AND b.screenshot_file_id = ? AND (b.created_by_user_id = ? OR ? = 1)`
+  ).bind(bookingId, dataChatId(env, chatId), chatId, Date.now(), CROP_REFERENCE, from.id, role === 'admin' ? 1 : 0).first();
 }
 
 // The same courts and controls as the Manage panels, as plain data for the
@@ -833,6 +895,9 @@ function courtSummary(env, booking, roster, tz, now, viewer = null) {
     // buttons let them; authorizeBookingChange still decides on the server.
     booker: Boolean(viewer && booking.created_by_user_id)
       && Number(booking.created_by_user_id) === Number(viewer.id),
+    // Named on the list only when it was not the organiser; a court's own
+    // screen names the booker whoever it was (see courtDetail).
+    bookedBy: otherBooker(ownerIdentity(env), booking),
     players: roster.map((player) => ({
       id: player.id, name: player.name, heads: playerHeads(player),
       unbilled: isHouseholdPlayer(env, player),
@@ -916,6 +981,7 @@ export async function bookingPanelView(env, chatId, bookingId) {
     ],
     [{ text: '🕐 Change time', callback_data: `sb:edit:${booking.id}:t` }],
   ];
+  if (hasScreenshotInChat(booking, chatId)) rows.push([screenshotButton(env, chatId, booking.id)]);
   if (capacity < MAX_CAPACITY) {
     rows.push([{
       text: `👥 Admin: room for ${capacity + 1}`, callback_data: `sb:cap:${booking.id}`,
@@ -1167,7 +1233,8 @@ export function boardButtonName(env, chatId) {
 // slug their row was written under, which is exactly what rememberPlayer moves.
 export async function notifyRosterOfChange(
   env, chatId, booking, from, action, heads = 1,
-  { callbackQueryId = null, tellActor = true } = {}
+  { callbackQueryId = null, tellActor = true, confirmActor = null, panelId = null, undo = null,
+    actorRevision = null, burstId = null, recovery = false } = {}
 ) {
   // Loud, not lenient: an unrecognised action falling through to one of the
   // messages would announce something that did not happen. 'added' is an
@@ -1176,16 +1243,29 @@ export async function notifyRosterOfChange(
   if (!['joined', 'left', 'added', 'plus', 'minus'].includes(action)) {
     throw new Error(`notifyRosterOfChange: unknown action "${action}"`);
   }
-  const left = action === 'left';
-  // These reads are independent and both sit before the notification burst;
-  // starting them together shortens the path after the tap was acknowledged.
-  const [tz, roster] = await Promise.all([
-    getTimezone(env, chatId), rosterFor(env, booking.id),
-  ]);
   const actor = identity(from);
-  const where = `${escapeHtml(courtName(booking))}\n`
+  burstId ||= crypto.randomUUID().replaceAll('-', '').slice(0, 24);
+  const expiresAt = booking.starts_at > Date.now() ? booking.starts_at : booking.ends_at;
+  let tz, roster;
+  try {
+    // Production mutations return this version from their transaction, so a
+    // failed preparation read cannot lose the action's ordering fence.
+    const currentRevision = (await actorRevisionStatement(env, booking.id, actor.userId, actor.slug).first())?.revision ?? 0;
+    if (actorRevision != null && actorRevision !== currentRevision) return { allTold: false, obsolete: true };
+    actorRevision ??= currentRevision;
+    [tz, roster] = await Promise.all([getTimezone(env, chatId), rosterFor(env, booking.id)]);
+  } catch (error) {
+    if (recovery) throw error;
+    const queued = await recoverRosterNoticeBurst(env, { burstId, chatId, booking, from, action, heads,
+      tellActor, undo, actorRevision, actorSlug: actor.slug, expiresAt,
+      bookingKey: `${booking.court}|${booking.starts_at}|${booking.ends_at}|${booking.reminder_generation || 0}` });
+    if (!queued) throw error;
+    return { allTold: false, queued: true };
+  }
+  const courtDetails = `${escapeHtml(courtName(booking))}\n`
     + `${shortDate(booking.starts_at, tz)} · `
-    + `${compactTimeRange(booking.starts_at, booking.ends_at, tz)} · `
+    + `${compactTimeRange(booking.starts_at, booking.ends_at, tz)}`;
+  const where = `${courtDetails} · `
     + `${slotsLabel(roster, booking.capacity || DEFAULT_CAPACITY)}\n`
     + `👥 ${playerTags(roster)}`;
   // The sponsor hears about both shares from the bot itself, not first from
@@ -1206,7 +1286,7 @@ export async function notifyRosterOfChange(
     minus: `👥 <b>${name}</b> is no longer bringing a friend to ${where}`,
   }[action];
   const toActor = {
-    joined: `✅ <b>You are on</b> ${where}`,
+    joined: `✅ <b>You are on</b> ${where}` + (heads > 1 ? twoShares : ''),
     left: `🚪 <b>You are off</b> ${where}`,
     added: `✅ <b>You are on</b> ${where}` + (heads > 1 ? twoShares : ''),
     plus: `👥 <b>Your +1 is on</b> ${where}${twoShares}`,
@@ -1219,8 +1299,8 @@ export async function notifyRosterOfChange(
   // being merged, and two copies of this would be a bug.
   const told = new Set();
   const sends = [];
-  // The Mini App says it on screen instead: a private message sent with no
-  // tap behind it is the kind Telegram can turn into a public one.
+  // The actor gets a confirmation even when they used the Mini App. The
+  // app also holds its own visible confirmation if Telegram cannot deliver.
   if (actor.userId) told.add(actor.userId);
   if (actor.userId && tellActor) {
     sends.push({
@@ -1238,27 +1318,105 @@ export async function notifyRosterOfChange(
       unreachable = true;
     }
   }
-  // The sends are independent people, so they go out together rather than one
-  // round trip at a time, and their cleanup rows land in a single batch — a
-  // full court is a dozen messages, and each was two subrequests on its own.
+  // Each send is claimed durably first. Independent recipients still go out
+  // together, with their optional cleanup records committed in one batch.
   const deleteAfter = endOfLocalDay(booking.starts_at, tz);
   const cleanups = [];
-  const outcomes = await Promise.all(sends.map(async (send) => ({
-    isActor: send.isActor,
-    outcome: await sendPrivately(env, chatId, send.html, send.userId, deleteAfter,
-      {
-        replyMarkup: OK_MARKUP,
-        cleanups,
+  const outcomes = await Promise.all(sends.map(async (send) => {
+    const replyMarkup = send.isActor && ['joined', 'left'].includes(action)
+      ? { inline_keyboard: [
+        ...(undo ? [[{ text: '↩️ Undo', callback_data: `sb:undo:${undo}` }]] : []),
+        [{ text: '🎾 Courts', callback_data: 'sb:join' }, ...OK_MARKUP.inline_keyboard[0]],
+      ] }
+      : OK_MARKUP;
+    // A tap inside a private court list can confirm in that same message.
+    // If Telegram refuses the edit, still send the actor their receipt.
+    if (send.isActor && confirmActor) {
+      const claim = !panelId || await claimSlotPanel(env, chatId, actor.userId, panelId, booking.id, burstId)
+        .catch(() => false);
+      if (claim) {
+        try {
+          const outcome = await editSlotPanel();
+          if (outcome) return outcome;
+        } finally {
+          if (panelId) await env.DB.prepare(`UPDATE slot_panel_claims SET lease_until = 0
+            WHERE chat_id = ? AND user_id = ? AND panel_id = ? AND owner = ?`)
+            .bind(chatId, actor.userId, String(panelId), burstId).run().catch(() => {});
+        }
+      }
+    }
+    async function editSlotPanel() {
+      const current = () => currentPanelMove(env, chatId, booking, actor, actorRevision, expiresAt, undo);
+      // Another surface may have changed the seat while we prepared the
+      // roster or while Telegram was applying this edit.
+      let edited = false;
+      try {
+        if (!await current()) return { isActor: true, outcome: 'obsolete' };
+        const view = { html: send.html, replyMarkup };
+        try {
+          await confirmActor(view);
+        } catch (error) {
+          if (!error.ambiguous) throw error;
+          // Reapply the identical edit once while holding the panel lease.
+          // Telegram's "not modified" confirms that the first request landed.
+          if (await current().catch(() => false)) {
+            try { await confirmActor(view); }
+            catch {
+              // Even a definite rejection of the retry says nothing about
+              // delivery of the original edit. Do not duplicate its Undo.
+              return { isActor: true, outcome: 'uncertain' };
+            }
+          }
+        }
+        edited = true;
+      } catch (error) {
+        console.log(`Slot confirmation edit failed: ${error.stack || error}`);
+      }
+      if (edited) {
+        // Read failure alone is not evidence that a delivered Undo expired.
+        const valid = await current().catch(() => current()).catch(() => null);
+        if (valid !== false) return { isActor: true, outcome: 'private' };
+        await confirmActor({ html: 'This confirmation is out of date. Open Courts to check your slot.',
+          replyMarkup: { inline_keyboard: [[{ text: 'Courts', callback_data: 'sb:join' }]] } });
+        return { isActor: true, outcome: 'obsolete' };
+      }
+    }
+    return { isActor: send.isActor,
+      outcome: await queuePrivateNotice(env, {
+        id: rosterNoticeId(burstId, send.userId), actorRevision, recovery,
+        actorKey: privateNoticeActorKey(actor.userId, actor.slug),
+        chatId, bookingId: booking.id, userId: send.userId, actorId: actor.userId || 0,
+        allowAbsent: send.isActor, replyMarkup, deleteAfter, cleanups,
+        // The roster can change before a retry. Persist only stable details.
+        html: send.html.replace(where, () => courtDetails), immediateHtml: send.html,
+        bookingKey: `${booking.court}|${booking.starts_at}|${booking.ends_at}|${booking.reminder_generation || 0}`,
+        expiresAt: Math.min(deleteAfter, booking.starts_at > Date.now() ? booking.starts_at : booking.ends_at),
+        undoToken: send.isActor ? undo : null,
         callbackQueryId: send.isActor ? send.callbackQueryId : null,
       }),
-  })));
+    };
+  }).map((job) => job.catch((error) => ({ error }))));
   await saveCleanups(env, cleanups);
+  const failed = outcomes.find((outcome) => outcome.error);
+  if (failed) throw failed.error;
   // Admin actions report whether their subject and the rest of the court were
   // actually reached rather than claiming success for a refused private send.
   return {
     allTold: Boolean(actor.userId) && !unreachable
       && outcomes.every((send) => send.outcome === 'private'),
   };
+}
+
+async function claimSlotPanel(env, chatId, userId, panelId, bookingId, owner) {
+  const now = Date.now();
+  const result = await env.DB.prepare(`INSERT INTO slot_panel_claims
+    (chat_id,user_id,panel_id,booking_id,owner,lease_until)
+    SELECT ?,?,?,id,?,? FROM bookings WHERE id = ? AND chat_id = ?
+    ON CONFLICT(chat_id,user_id,panel_id) DO UPDATE SET
+      owner = excluded.owner, lease_until = excluded.lease_until
+    WHERE booking_id = excluded.booking_id AND lease_until <= ?`)
+    .bind(chatId, userId, String(panelId), owner, now + 60000, bookingId, dataChatId(env, chatId), now).run();
+  return result.meta.changes > 0;
 }
 
 export async function deletePanelView(env, chatId, bookingId, now = Date.now(), { fromReceipt = false } = {}) {
@@ -1403,78 +1561,124 @@ async function sendPrivately(env, chatId, html, userId, deleteAfter, options = {
 // which may be no chat the bot can still post to, so it goes to a chat the bot
 // is actually in.
 //
-// Answers 'sent'; 'uncertain' for a send cut off by the timeout (it may have
-// landed, so it is not sent again); 'refused' when the group itself is gone
+// Answers 'sent'; 'uncertain' when a timeout, connection or response decoding
+// failure hides whether it landed, so it is not sent again; 'refused' when the group itself is gone
 // for good, which a retry every minute until the court starts would not fix;
 // or 'failed', which is worth another go on the next tick.
 //
-// With `tracked`, the reminder is linked to its court so refreshReminders can
-// redraw its roster. A booking from before rosters existed is not: its
-// reminder tags the booker, whom no roster lists.
-async function remindPublicly(env, booking, roster, headline, tz, { tracked = false } = {}) {
+// Every reminder follows its court's roster, including an empty one. There is
+// no reliable distinction between a legacy booking and a modern empty court.
+async function remindPublicly(env, booking, roster, headline, tz) {
   const chatId = reachableChat(env, { chat_id: booking.chat_id }, booking.chat_id);
   const head = reminderHead(booking, headline, tz);
   const sent = await sendMessage(env, chatId, reminderBody(head, roster));
   if (sent.ok && sent.result) {
-    const record = tracked && sent.result.message_id
-      ? saveCleanups(env, [env.DB.prepare(
-        `INSERT INTO sent_messages
-          (chat_id, receiver_user_id, message_id, is_ephemeral, delete_after, created_at,
-           booking_id, reminder_head)
-         VALUES (?, NULL, ?, 0, ?, ?, ?, ?)`
-      ).bind(
-        chatId, sent.result.message_id, reminderExpiry(booking, tz), Date.now(), booking.id, head
-      )])
-      : scheduleCleanup(env, chatId, sent.result, null, reminderExpiry(booking, tz));
-    await Promise.all([
-      record,
-      replaceEarlierReminder(env, chatId, booking, sent.result.message_id),
-    ]);
-    // The roster was read before the send, and a join or leave in between
-    // looked for this reminder before it was recorded and found nothing to
-    // edit. Read again now that it is findable, and catch up if it moved.
-    if (tracked && sent.result.message_id) {
-      const current = await rosterFor(env, booking.id).catch(() => null);
-      if (current && reminderBody(head, current) !== reminderBody(head, roster)) {
-        await refreshReminders(env, booking.id);
+    if (!sent.result.message_id) {
+      await scheduleCleanup(env, chatId, sent.result, null, reminderExpiry(booking, tz));
+      return 'sent';
+    }
+    const messageId = sent.result.message_id;
+    const record = () => recordDeliveredReminder(env, chatId, booking, messageId,
+      head, head.includes('Squash in 2 hours!') ? 2 : 1, reminderExpiry(booking, tz));
+    try {
+      await record();
+    } catch (error) {
+      console.log(`Reminder ${chatId}/${messageId} for booking ${booking.id} tracking exhausted: ${error.stack || error}`);
+      // Only a positively removed new copy makes another send safe. Generic
+      // forbidden/cannot-delete errors do not prove the message disappeared.
+      const removed = await deleteMessage(env, chatId, messageId);
+      if (removed.ok || /message (?:to delete )?not found|MESSAGE_NOT_FOUND|MESSAGE_ID_INVALID/i
+        .test(String(removed.description || ''))) {
+        return 'failed';
+      }
+      // The network roundtrip is an independent recovery opportunity after
+      // the database outage. Preserve the known id; never repeat this send.
+      try {
+        await record();
+      } catch (retryError) {
+        console.log(`UNTRACKED reminder ${chatId}/${messageId} booking ${booking.id}; deletion unconfirmed; tracking recovery failed: ${retryError.stack || retryError}`);
+        await enqueueReminderTracking(env, booking, chatId, messageId, head,
+          head.includes('Squash in 2 hours!') ? 2 : 1, reminderExpiry(booking, tz));
+        return 'untracked';
       }
     }
+    await refreshReminders(env, booking.id);
     return 'sent';
   }
-  if (sent.timedOut) return 'uncertain';
+  if (sent.timedOut || sent.transportError) return 'uncertain';
   return CHAT_GONE.test(String(sent.description || '')) ? 'refused' : 'failed';
 }
 
-// The group holds at most one reminder per court: the 2-hour reminder takes
-// the day's one down, and the last is deleted when the court ends. The booking
-// keeps its latest reminder's id for the next one to remove. Best effort, and
-// it never throws: the new reminder is out, and a throw here would hand its
-// claims back and send it again.
-async function replaceEarlierReminder(env, chatId, booking, messageId) {
-  const earlier = booking.reminder_message_id;
-  const remember = (async () => env.DB.prepare(
-    'UPDATE bookings SET reminder_message_id = ? WHERE id = ?'
-  ).bind(messageId || null, booking.id).run())().catch((error) => {
-      console.log(`Reminder id for booking ${booking.id} not kept: ${error.stack || error}`);
-    });
-  if (!earlier || Number(earlier) === Number(messageId)) {
-    await remember;
-    return;
-  }
-  const remove = (async () => {
-    const removed = await deleteMessage(env, chatId, earlier);
-    if (!removed.ok && !DELETE_SETTLED.test(String(removed.description || ''))) {
-      // Its cleanup row still takes it down when the court ends.
-      console.log(`Earlier reminder ${chatId}/${earlier} not deleted: ${removed.description}`);
-      return;
+const reminderKey = booking => `${booking.court}|${booking.starts_at}|${booking.ends_at}|${booking.reminder_generation || 0}`;
+const reminderSqlKey = alias => `${alias}.court || '|' || ${alias}.starts_at || '|' || ${alias}.ends_at || '|' || ${alias}.reminder_generation`;
+
+async function recordDeliveredReminder(env, chatId, booking, messageId, head, phase, expiry) {
+  const now = Date.now();
+  const winner = `SELECT m.id FROM sent_messages m JOIN bookings b ON b.id = m.reminder_owner_id
+    WHERE b.id = ? AND m.booking_id = b.id AND m.reminder_key = ${reminderSqlKey('b')}
+    ORDER BY m.reminder_phase DESC, m.id DESC LIMIT 1`;
+  let recorded = false;
+  for (let attempt = 0; attempt < 3 && !recorded; attempt++) {
+    try {
+      const statements = [
+        // A moved court's old reminder is unlinked from its roster. Its last
+        // pointer still identifies it for retirement, including pre-upgrade rows.
+        env.DB.prepare(`UPDATE sent_messages SET reminder_owner_id = ?
+          WHERE reminder_owner_id IS NULL AND chat_id = ? AND is_ephemeral = 0
+            AND message_id = (SELECT reminder_message_id FROM bookings WHERE id = ?)
+            AND (booking_id IS NULL OR booking_id = ?)`)
+          .bind(booking.id, chatId, booking.id, booking.id),
+        env.DB.prepare(`INSERT INTO sent_messages
+          (chat_id,receiver_user_id,message_id,is_ephemeral,delete_after,created_at,
+           booking_id,reminder_head,reminder_owner_id,reminder_key,reminder_phase)
+          SELECT ?,NULL,?,0,?,?,?,?,?,?,?
+          WHERE NOT EXISTS (SELECT 1 FROM sent_messages WHERE chat_id = ? AND message_id = ?
+            AND reminder_owner_id = ?)`)
+          .bind(chatId, messageId, expiry, now, booking.id, head, booking.id, reminderKey(booking), phase,
+            chatId, messageId, booking.id),
+        // Ranking uses current durable rows and the current booking generation.
+        // A delayed morning response cannot replace the two-hour reminder.
+        env.DB.prepare(`UPDATE sent_messages SET delete_after = MIN(delete_after, ?), booking_id = NULL
+          WHERE reminder_owner_id = ? AND id IS NOT (${winner})`)
+          .bind(now, booking.id, booking.id),
+        env.DB.prepare(`UPDATE bookings SET reminder_message_id =
+          (SELECT message_id FROM sent_messages WHERE id = (${winner})) WHERE id = ?`)
+          .bind(booking.id, booking.id),
+        ...(phase === 2 ? [
+          // A delivered two-hour reminder supersedes an earlier day's send,
+          // including one safely rearmed by compensation in this same sweep.
+          env.DB.prepare(`UPDATE bookings SET reminder_sent = 1 WHERE ${REMINDER_GENERATION_GUARD}`)
+            .bind(...reminderGeneration(booking)),
+          env.DB.prepare(`UPDATE booking_players SET reminder_sent = 1 WHERE booking_id = ?
+            AND EXISTS (SELECT 1 FROM bookings WHERE ${REMINDER_GENERATION_GUARD})`)
+            .bind(booking.id, ...reminderGeneration(booking)),
+        ] : []),
+      ];
+      if (typeof env.DB.batch === 'function') await env.DB.batch(statements);
+      else for (const statement of statements) await statement.run();
+      recorded = true;
+    } catch (error) {
+      if (attempt === 2) throw error;
+      console.log(`Reminder tracking transaction retry: ${error.message || error}`);
     }
-    await env.DB.prepare(
-      'DELETE FROM sent_messages WHERE chat_id = ? AND message_id = ? AND is_ephemeral = 0'
-    ).bind(chatId, earlier).run();
-  })().catch((error) => {
-    console.log(`Earlier reminder for booking ${booking.id} failed: ${error.stack || error}`);
-  });
-  await Promise.all([remember, remove]);
+  }
+  // Retirement was committed before deletion. Cleanup failures here must not
+  // be mistaken for an unrecorded new message and trigger compensation.
+  try {
+  const { results } = await env.DB.prepare(`SELECT id,chat_id,message_id FROM sent_messages
+    WHERE reminder_owner_id = ? AND booking_id IS NULL AND delete_after <= ? ORDER BY id LIMIT 100`)
+    .bind(booking.id, now).all();
+  for (let start = 0; start < results.length; start += 6) {
+    await Promise.all(results.slice(start, start + 6).map(async row => {
+      const removed = await deleteMessage(env, row.chat_id, row.message_id);
+      if (removed.ok || DELETE_SETTLED.test(String(removed.description || ''))) {
+        await env.DB.prepare('DELETE FROM sent_messages WHERE id = ?').bind(row.id).run();
+      }
+    }));
+  }
+  } catch (error) {
+    console.log(`Retired reminders for booking ${booking.id} cleanup deferred: ${error.stack || error}`);
+  }
 }
 
 // Maintenance has no incoming update to tell it which chat it is running for, so
@@ -1504,11 +1708,13 @@ const PURGE_GIVE_UP_MS = 24 * 60 * 60 * 1000;
 
 async function purgeFinishedMessages(env, now) {
   let failures = 0;
-  const scope = chatScope(env, 'chat_id');
+  const chats = maintenanceChats(env);
+  const ids = chats.map(() => '?').join(', ') || 'NULL';
   const { results } = await env.DB.prepare(
-    `SELECT * FROM sent_messages WHERE delete_after <= ?${scope.sql}
+    `SELECT * FROM sent_messages WHERE delete_after <= ?
+       AND (chat_id IN (${ids}) OR ${DIRECT_MESSAGE} OR ${SCREENSHOT_VIEW})
      ORDER BY delete_after LIMIT 100`
-  ).bind(now, ...scope.args).all();
+  ).bind(now, ...chats).all();
   // Six deletes at a time, which is as many connections as a Worker holds
   // open at once, and the rows that went in one statement at the end. One
   // delete and one row write after another made a full window two hundred
@@ -1559,30 +1765,124 @@ const PURGE_PARALLEL = 6;
 // a time, each reading the roster when its turn comes, so two quick taps
 // cannot land the older roster last. Never throws: the roster change it follows
 // has already been saved and answered.
+const REMINDER_EDIT_LEASE_MS = 60000; // Longer than Telegram's bounded 15-second request.
+const REMINDER_EDIT_SEND_BUDGET_MS = 15000;
+
+async function invalidateReminderRendering(env, messageRowId, bookingId) {
+  // A lost lease holder may have overwritten the new owner's rendering.
+  // Advancing the revision after that completion forces a fresh redraw even
+  // when the newer owner already acknowledged its own snapshot.
+  await env.DB.prepare(`UPDATE sent_messages SET reminder_revision = reminder_revision + 1,
+    reminder_retry_at = 0 WHERE id = ? AND booking_id = ? AND reminder_head IS NOT NULL
+      AND delete_after > ?`).bind(messageRowId, bookingId, Date.now()).run();
+}
+
 export function refreshReminders(env, bookingId) {
   return serializedRedraw(env.DB, `reminders:${bookingId}`, bookingId, async () => {
     try {
+      const chats = allowedChats(env);
+      if (!chats.length) return;
+      const served = `chat_id IN (${chats.map(() => '?').join(',')})
+        AND EXISTS (SELECT 1 FROM bookings b WHERE b.id = sent_messages.booking_id
+          AND b.chat_id = COALESCE(?, sent_messages.chat_id))`;
       const { results } = await env.DB.prepare(
-        `SELECT chat_id, message_id, reminder_head FROM sent_messages
-         WHERE booking_id = ? AND reminder_head IS NOT NULL`
-      ).bind(bookingId).all();
-      if (!results.length) return;
-      const roster = await rosterFor(env, bookingId);
-      await Promise.all(results.map(async (row) => {
-        const edited = await editMessage(env, row.chat_id, row.message_id,
-          reminderBody(row.reminder_head, roster));
-        if (!edited.ok && !/not modified/i.test(String(edited.description || ''))) {
-          console.log(`Reminder ${row.chat_id}/${row.message_id} not updated: ${edited.description}`);
+        `SELECT id FROM sent_messages WHERE booking_id = ? AND reminder_head IS NOT NULL
+          AND delete_after > ? AND ${served}`
+      ).bind(bookingId, Date.now(), ...chats, sharingData(env)).all();
+      for (const candidate of results) {
+        const token = crypto.randomUUID();
+        const now = Date.now();
+        // The durable lease precedes both roster and revision reads. Other
+        // Workers cannot send an older drawing while this one is in flight.
+        const claimed = await env.DB.prepare(`UPDATE sent_messages SET reminder_edit_token = ?,
+          reminder_edit_until = ?, reminder_synced_revision = MIN(reminder_synced_revision, reminder_revision - 1)
+          WHERE id = ? AND booking_id = ? AND delete_after > ? AND reminder_edit_until <= ?`)
+          .bind(token, now + REMINDER_EDIT_LEASE_MS, candidate.id, bookingId, now, now).run();
+        if (!claimed.meta.changes) continue;
+        let editAttempted = false;
+        try {
+          const row = await env.DB.prepare(`SELECT * FROM sent_messages WHERE id = ? AND reminder_edit_token = ?`)
+            .bind(candidate.id, token).first();
+          if (!row) continue;
+          const roster = await rosterFor(env, bookingId);
+          // Database responses can consume most of the original lease. Renew
+          // after every read and check its remaining time after the awaited
+          // renewal, before making any Telegram side effect.
+          const renewedUntil = Date.now() + REMINDER_EDIT_LEASE_MS;
+          const renewed = await env.DB.prepare(`UPDATE sent_messages SET reminder_edit_until = ?
+            WHERE id = ? AND booking_id = ? AND reminder_edit_token = ? AND delete_after > ?
+              AND chat_id = ? AND ${served}`)
+            .bind(renewedUntil, row.id, bookingId, token, Date.now(), row.chat_id, ...chats, sharingData(env)).run();
+          if (!renewed.meta.changes || renewedUntil - Date.now() < REMINDER_EDIT_SEND_BUDGET_MS) continue;
+          editAttempted = true;
+          const edited = await editMessage(env, row.chat_id, row.message_id,
+            reminderBody(row.reminder_head, roster));
+          if (!edited.ok && !/not modified/i.test(String(edited.description || ''))) {
+            console.log(`Reminder ${row.chat_id}/${row.message_id} not updated: ${edited.description}`);
+            const released = await env.DB.prepare(`UPDATE sent_messages SET reminder_retry_at = ?,
+              reminder_edit_token = NULL, reminder_edit_until = 0
+              WHERE id = ? AND reminder_edit_token = ?`)
+              .bind(Date.now() + 60000, row.id, token).run();
+            if (!released.meta.changes) await invalidateReminderRendering(env, row.id, bookingId);
+            continue;
+          }
+          // A stale lease holder cannot acknowledge or unlock a new owner's
+          // work; a concurrent roster change remains a newer pending revision.
+          const acknowledged = await env.DB.prepare(`UPDATE sent_messages SET reminder_synced_revision = ?, reminder_retry_at = 0,
+            reminder_edit_token = NULL, reminder_edit_until = 0 WHERE id = ? AND reminder_edit_token = ?`)
+            .bind(row.reminder_revision, row.id, token).run();
+          if (!acknowledged.meta.changes) await invalidateReminderRendering(env, row.id, bookingId);
+        } catch (error) {
+          // Retain the lease on an interrupted/read/ack failure. Its expiry is
+          // a durable retry deadline and prevents another overlapping edit.
+          console.log(`Reminder redraw ${candidate.id} failed: ${error.stack || error}`);
+          if (editAttempted) {
+            await invalidateReminderRendering(env, candidate.id, bookingId)
+              .catch((failure) => console.log(`Reminder ${candidate.id} reconciliation could not be queued: ${failure.stack || failure}`));
+          }
         }
-      }));
+      }
     } catch (error) {
       console.log(`Reminder update for booking ${bookingId} failed: ${error.stack || error}`);
     }
   });
 }
 
-// One claim per player, so someone who joins after the first reminder has gone
-// out still gets their own, and a failed send is retried only for that person.
+// Pending revisions are written by the roster mutation's database trigger, so
+// even an interrupted webhook leaves the repair durable. Bound each sweep and
+// scope both the booking and physical message chat to the served data.
+async function retryReminderEdits(env, now) {
+  const chats = allowedChats(env);
+  if (!chats.length) return 0;
+  const { results } = await env.DB.prepare(
+    `SELECT m.booking_id FROM sent_messages m JOIN bookings b ON b.id = m.booking_id
+     WHERE m.reminder_head IS NOT NULL AND m.reminder_revision > m.reminder_synced_revision
+       AND m.delete_after > ? AND m.reminder_retry_at <= ? AND m.reminder_edit_until <= ?
+       AND m.chat_id IN (${chats.map(() => '?').join(',')})
+       AND b.chat_id = COALESCE(?, m.chat_id)
+     GROUP BY m.booking_id ORDER BY MIN(m.reminder_retry_at), m.booking_id LIMIT 100`
+  ).bind(now, now, now, ...chats, sharingData(env)).all();
+  // Six court redraws at a time keeps Telegram connections bounded.
+  for (let start = 0; start < results.length; start += PURGE_PARALLEL) {
+    await Promise.all(results.slice(start, start + PURGE_PARALLEL)
+      .map((row) => refreshReminders(env, row.booking_id)));
+  }
+  return 0;
+}
+
+// An explicit admin refresh also reconciles reminders left by an older
+// deployment or by a roster edit Telegram could not apply at the time.
+export async function refreshChatReminders(env, chatId) {
+  const { results } = await env.DB.prepare(
+    `SELECT DISTINCT m.booking_id FROM sent_messages m
+     JOIN bookings b ON b.id = m.booking_id
+     WHERE b.chat_id = ? AND m.chat_id = ? AND m.reminder_head IS NOT NULL`
+  ).bind(dataChatId(env, chatId), chatId).all();
+  await Promise.all(results.map((row) => refreshReminders(env, row.booking_id)));
+}
+
+// Eligible players identify due courts. Each phase is claimed once per court,
+// with its current roster captured inside the same transaction.
 async function sendClaimedReminders(env, now, column, headline) {
   const scope = chatScope(env, 'b.chat_id');
   // Rosters are seeded with their flags unspent, so the booking-level flag is
@@ -1601,12 +1901,7 @@ async function sendClaimedReminders(env, now, column, headline) {
      ORDER BY b.${column}_at, p.id LIMIT 200`
   ).bind(now, now, ...scope.args).all();
 
-  // One court at a time, its players together. The claims go out at once,
-  // then the first player's reminder alone: a chat that cannot take private
-  // messages says so on that first send, and the court gets one public
-  // reminder rather than a public copy, posted and deleted, for every player.
-  // The rest of the court is sent to side by side, with their cleanup rows in
-  // one batch. A full court used to be four round trips a player, in a row.
+  // Group eligible players so each court gets one public reminder.
   const courts = new Map();
   for (const row of results) {
     if (!courts.has(row.id)) courts.set(row.id, []);
@@ -1624,84 +1919,204 @@ async function sendClaimedReminders(env, now, column, headline) {
   return failures;
 }
 
-async function remindCourt(env, rows, column, headline) {
-  // The roster and the timezones are read beside the claims, so a read that
-  // fails cannot strand a claim taken alongside it: every claim this pass
-  // took is handed back if anything after the claims throws.
-  const [claims, roster, zones] = await Promise.all([
-    Promise.allSettled(rows.map((row) => env.DB.prepare(
-      `UPDATE booking_players SET ${column}_sent = 1 WHERE id = ? AND ${column}_sent = 0`
-    ).bind(row.player_row_id).run())),
-    rosterFor(env, rows[0].id).catch((error) => ({ error })),
-    Promise.all(rows.map((row) => getTimezone(env, row.player_chat_id || row.chat_id)))
-      .catch((error) => ({ error })),
-  ]);
-  const taken = rows.filter((row, index) =>
-    claims[index].status === 'fulfilled' && claims[index].value.meta.changes);
-  const claimFailures = claims.filter((claim) => claim.status === 'rejected').length;
-  for (const claim of claims) {
-    if (claim.status === 'rejected') {
-      console.log(`${column} reminder claim failed: ${claim.reason.stack || claim.reason}`);
-    }
-  }
+// Both the phase deadlines and the court's identity form the generation. A
+// stale sweep may neither consume nor hand back a rescheduled court's flags.
+const reminderGeneration = booking => [booking.id, booking.chat_id, String(booking.court),
+  booking.starts_at, booking.ends_at, booking.reminder_at, booking.pre_reminder_at, booking.reminder_generation || 0];
+const REMINDER_GENERATION_GUARD = 'id = ? AND chat_id = ? AND court = ? AND starts_at = ? AND ends_at = ? AND reminder_at = ? AND pre_reminder_at = ? AND reminder_generation = ?';
+
+const reminderRecoveryBooking = booking => ({
+  id: booking.id, chat_id: booking.chat_id, court: String(booking.court),
+  starts_at: booking.starts_at, ends_at: booking.ends_at,
+  reminder_at: booking.reminder_at, pre_reminder_at: booking.pre_reminder_at,
+  reminder_generation: booking.reminder_generation || 0,
+});
+
+async function enqueueReminderRelease(env, booking, column, claimToken) {
+  if (!env.REMINDER_RECOVERY || typeof env.REMINDER_RECOVERY.send !== 'function') return false;
   try {
-    if (roster.error) throw roster.error;
-    if (zones.error) throw zones.error;
-    return claimFailures + await remindClaimed(env, rows, taken, roster, zones, column, headline);
+    await env.REMINDER_RECOVERY.send({ type: 'release', column, claimToken,
+      booking: reminderRecoveryBooking(booking) });
+    return true;
   } catch (error) {
-    const ids = taken.map((row) => row.player_row_id);
-    if (ids.length) {
-      await env.DB.prepare(
-        `UPDATE booking_players SET ${column}_sent = 0
-         WHERE id IN (${ids.map(() => '?').join(', ')})`
-      ).bind(...ids).run().catch(() => {});
+    console.log(`Reminder recovery enqueue ${column} booking ${booking.id} token ${claimToken} failed: ${error.stack || error}`);
+    return false;
+  }
+}
+
+async function enqueueReminderTracking(env, booking, chatId, messageId, head, phase, expiry) {
+  if (!env.REMINDER_RECOVERY || typeof env.REMINDER_RECOVERY.send !== 'function') return false;
+  try {
+    await env.REMINDER_RECOVERY.send({ type: 'track', booking: reminderRecoveryBooking(booking),
+      chatId, messageId, head, phase, expiry });
+    return true;
+  } catch (error) {
+    console.log(`Reminder tracking recovery enqueue ${chatId}/${messageId} booking ${booking.id} failed: ${error.stack || error}`);
+    return false;
+  }
+}
+
+async function retireRecoveredReminder(env, body) {
+  const now = Date.now();
+  // Persist the exact known id before attempting deletion, so an uncertain
+  // delete remains due in ordinary cleanup after the Queue job is handled.
+  const statements = [
+    env.DB.prepare(`INSERT INTO sent_messages
+      (chat_id,receiver_user_id,message_id,is_ephemeral,delete_after,created_at,
+       booking_id,reminder_head,reminder_owner_id,reminder_key,reminder_phase)
+      SELECT ?,NULL,?,0,?,?,NULL,?,?,?,?
+      WHERE NOT EXISTS (SELECT 1 FROM sent_messages WHERE chat_id = ? AND message_id = ?
+        AND reminder_owner_id = ?)`)
+      .bind(body.chatId, body.messageId, Math.min(body.expiry, now), now, body.head,
+        body.booking.id, reminderKey(body.booking), body.phase, body.chatId, body.messageId, body.booking.id),
+    env.DB.prepare(`UPDATE sent_messages SET booking_id = NULL, delete_after = MIN(delete_after, ?)
+      WHERE chat_id = ? AND message_id = ? AND reminder_owner_id = ?`)
+      .bind(now, body.chatId, body.messageId, body.booking.id),
+  ];
+  if (typeof env.DB.batch === 'function') await env.DB.batch(statements);
+  else for (const statement of statements) await statement.run();
+  const removed = await deleteMessage(env, body.chatId, body.messageId);
+  if (removed.ok || DELETE_SETTLED.test(String(removed.description || ''))) {
+    await env.DB.prepare(`DELETE FROM sent_messages
+      WHERE chat_id = ? AND message_id = ? AND reminder_owner_id = ?`)
+      .bind(body.chatId, body.messageId, body.booking.id).run();
+  }
+}
+
+// Queue bodies contain schedule fields only, never names, rosters or actors.
+// Returning acknowledges invalid/stale/replayed work; database failures throw
+// so the Queue can retain and retry it independently of the original Worker.
+export async function consumeReminderRecovery(env, body) {
+  if (!body || !['release', 'track'].includes(body.type)) return;
+  const booking = body.booking;
+  if (!booking || typeof booking.court !== 'string' || !booking.court.length
+    || !Number.isSafeInteger(booking.id) || booking.id <= 0
+    || !Number.isSafeInteger(booking.chat_id) || !maintenanceChats(env).includes(booking.chat_id)
+    || !['starts_at', 'ends_at', 'reminder_at', 'pre_reminder_at', 'reminder_generation']
+      .every(key => Number.isSafeInteger(booking[key])) || booking.reminder_generation < 0) return;
+  if (body.type === 'release') {
+    if (!['reminder', 'pre_reminder'].includes(body.column) || typeof body.claimToken !== 'string'
+      || !body.claimToken.length || body.claimToken.length > 128) return;
+    await releaseReminder(env, booking, body.column, body.claimToken);
+    return;
+  }
+  if (!Number.isSafeInteger(body.chatId) || !maintenanceChats(env).includes(body.chatId)
+    || !Number.isSafeInteger(body.messageId) || body.messageId <= 0
+    || typeof body.head !== 'string' || !body.head.length || body.head.length > 4096
+    || ![1, 2].includes(body.phase) || !Number.isSafeInteger(body.expiry) || body.expiry <= 0) return;
+  if (body.expiry <= Date.now()) {
+    await retireRecoveredReminder(env, body);
+    return;
+  }
+  // Recording atomically ranks the known message against the current booking
+  // generation. Moved/cancelled copies are retired instead of being reattached.
+  await recordDeliveredReminder(env, body.chatId, booking, body.messageId, body.head, body.phase, body.expiry);
+  await refreshReminders(env, booking.id);
+}
+
+async function claimReminder(env, booking, column, empty = false) {
+  const claimToken = crypto.randomUUID();
+  const eligible = empty
+    ? 'NOT EXISTS (SELECT 1 FROM booking_players p WHERE p.booking_id = bookings.id)'
+    : `EXISTS (SELECT 1 FROM booking_players p WHERE p.booking_id = bookings.id
+        AND p.${column}_sent = 0 AND p.created_at <= bookings.${column}_at)`;
+  try {
+    const claim = env.DB.prepare(`UPDATE bookings SET ${column}_sent = 1, ${column}_claim_token = ?
+      WHERE ${REMINDER_GENERATION_GUARD} AND ${column}_sent = 0 AND ${eligible}`)
+      .bind(claimToken, ...reminderGeneration(booking));
+    if (typeof env.DB.batch === 'function') {
+      const [claimed, , roster] = await env.DB.batch([claim,
+        env.DB.prepare(`UPDATE booking_players SET ${column}_sent = 1
+          WHERE booking_id = ? AND changes() = 1
+            AND EXISTS (SELECT 1 FROM bookings WHERE ${REMINDER_GENERATION_GUARD}
+              AND ${column}_sent = 1 AND ${column}_claim_token = ?)`)
+          .bind(booking.id, ...reminderGeneration(booking), claimToken),
+        env.DB.prepare('SELECT * FROM booking_players WHERE booking_id = ? ORDER BY id').bind(booking.id),
+      ]);
+      return claimed.meta.changes ? { claimToken, roster: roster.results } : null;
     }
+    const claimed = await claim.run();
+    if (!claimed.meta.changes) return null;
+    await env.DB.prepare(`UPDATE booking_players SET ${column}_sent = 1 WHERE booking_id = ?
+      AND EXISTS (SELECT 1 FROM bookings WHERE ${REMINDER_GENERATION_GUARD}
+        AND ${column}_sent = 1 AND ${column}_claim_token = ?)`)
+      .bind(booking.id, ...reminderGeneration(booking), claimToken).run();
+    return { claimToken, roster: empty ? [] : await rosterFor(env, booking.id) };
+  } catch (error) {
+    // A failed response need not mean a rolled-back transaction. The locally
+    // generated token identifies exactly our claim, even after a lost answer.
+    try {
+      const current = await env.DB.prepare(`SELECT ${column}_sent AS spent, ${column}_claim_token AS token
+        FROM bookings WHERE ${REMINDER_GENERATION_GUARD}`)
+        .bind(...reminderGeneration(booking)).first();
+      if (current?.token === claimToken && current.spent) {
+        return { claimToken, roster: await rosterFor(env, booking.id) };
+      }
+      // A readable different token proves this Worker owns no claim to send.
+      if (!current || current.token !== claimToken) {
+        console.log(`Reminder claim ${column} booking ${booking.id} did not persist our token: ${error.stack || error}`);
+        return null;
+      }
+    } catch (readError) {
+      console.log(`Reminder claim ${column} booking ${booking.id} token ${claimToken} ownership unresolved: ${readError.stack || readError}`);
+    }
+    await enqueueReminderRelease(env, booking, column, claimToken);
     throw error;
   }
 }
 
-// `taken` are the rows whose claim this pass won. The court gets one group
-// message tagging its whole roster, so the rest of the roster is claimed first
-// and the message is sent once; a player seated by handle alone is tagged and
-// notified with everyone else. Anything thrown from here hands every claim
-// back, so nothing here may throw once the reminder has gone out.
-async function remindClaimed(env, rows, taken, roster, zones, column, headline) {
-  if (!taken.length) return 0;
-  const booking = taken[0];
-  const { results: unclaimed } = await env.DB.prepare(
-    `SELECT id FROM booking_players WHERE booking_id = ? AND ${column}_sent = 0`
-  ).bind(booking.id).all();
-  await env.DB.prepare(
-    `UPDATE booking_players SET ${column}_sent = 1 WHERE booking_id = ? AND ${column}_sent = 0`
-  ).bind(booking.id).run();
-  let outcome;
-  try {
-    outcome = await remindPublicly(env, booking, roster, headline, zones[rows.indexOf(booking)],
-      { tracked: true });
-  } catch (error) {
-    console.log(`${column} reminder for booking ${booking.id} failed: ${error.stack || error}`);
-    outcome = 'failed';
+async function releaseReminder(env, booking, column, claimToken) {
+  // Another sweep can deliver the two-hour phase while this morning send is
+  // in flight. Its durable supersession must survive a late morning failure.
+  const superseded = column === 'reminder'
+    ? `AND NOT EXISTS (SELECT 1 FROM sent_messages m WHERE m.booking_id = bookings.id
+        AND m.reminder_owner_id = bookings.id AND m.reminder_phase = 2
+        AND m.reminder_key = ${reminderSqlKey('bookings')})`
+    : '';
+  const batch = typeof env.DB.batch === 'function';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const statements = [
+        env.DB.prepare(`UPDATE bookings SET ${column}_sent = 0, ${column}_claim_token = NULL
+          WHERE ${REMINDER_GENERATION_GUARD} AND ${column}_claim_token = ? ${superseded}`)
+          .bind(...reminderGeneration(booking), claimToken),
+        env.DB.prepare(`UPDATE booking_players SET ${column}_sent = 0 WHERE booking_id = ?
+          ${batch ? 'AND changes() = 1' : ''}
+          AND EXISTS (SELECT 1 FROM bookings WHERE ${REMINDER_GENERATION_GUARD}
+            AND ${column}_sent = 0 AND ${column}_claim_token IS NULL)`)
+          .bind(booking.id, ...reminderGeneration(booking)),
+      ];
+      if (batch) await env.DB.batch(statements);
+      else if ((await statements[0].run()).meta.changes) await statements[1].run();
+      return;
+    } catch (error) {
+      console.log(`Reminder release ${column} booking ${booking.id} generation ${booking.reminder_generation || 0} attempt ${attempt + 1} failed: ${error.stack || error}`);
+      if (attempt === 2) throw error;
+    }
   }
-  if (outcome === 'uncertain' || outcome === 'refused') {
-    console.log(`${column} reminder for booking ${booking.id} ${outcome === 'refused'
-      ? 'refused by Telegram' : 'timed out, may have arrived'}; not retried`);
-  }
-  if (outcome !== 'failed') return 0;
-  const handBack = [...taken.map((row) => row.player_row_id),
-    ...unclaimed.map((player) => player.id)];
-  try {
-    await env.DB.prepare(
-      `UPDATE booking_players SET ${column}_sent = 0
-       WHERE id IN (${handBack.map(() => '?').join(', ')})`
-    ).bind(...handBack).run();
-  } catch (error) {
-    console.log(`${column} reminder hand-back failed: ${error.stack || error}`);
-  }
-  return 1;
 }
 
-// Bookings made before rosters existed have nobody to remind individually, so
-// they keep the original booking-level reminder, tagging whoever booked them.
+async function remindCourt(env, rows, column, headline) {
+  const booking = rows[0];
+  const tz = await getTimezone(env, booking.player_chat_id || booking.chat_id);
+  const { claimToken, roster } = await claimReminder(env, booking, column) || {};
+  if (!claimToken) return 0;
+  const outcome = await remindPublicly(env, booking, roster, headline, tz);
+  if (outcome === 'failed') {
+    await enqueueReminderRelease(env, booking, column, claimToken);
+    await releaseReminder(env, booking, column, claimToken);
+    return 1;
+  }
+  if (outcome === 'untracked') return 1;
+  if (outcome === 'uncertain' || outcome === 'refused') {
+    console.log(`${column} reminder for booking ${booking.id} ${outcome === 'refused'
+      ? 'refused by Telegram' : 'delivery uncertain, may have arrived'}; not retried`);
+  }
+  return 0;
+}
+
+// Empty courts still receive one tracked reminder. A booker can have left just
+// like any other player, so inventing a booker roster here would tag a leaver.
 async function remindRosterlessBookings(env, now, column, headline) {
   const scope = chatScope(env, 'b.chat_id');
   const { results } = await env.DB.prepare(
@@ -1714,23 +2129,20 @@ async function remindRosterlessBookings(env, now, column, headline) {
   let failures = 0;
   for (const booking of results) {
     try {
-      const claim = await env.DB.prepare(
-        `UPDATE bookings SET ${column}_sent = 1 WHERE id = ? AND ${column}_sent = 0`
-      ).bind(booking.id).run();
-      if (!claim.meta.changes || !booking.created_by_user_id) continue;
+      // Reads that can fail belong before the irreversible send claim.
       const tz = await getTimezone(env, booking.chat_id);
-      const roster = [{
-        user_id: booking.created_by_user_id,
-        name: booking.created_by_name || 'Squash player',
-      }];
+      const { claimToken, roster } = await claimReminder(env, booking, column, true) || {};
+      if (!claimToken) continue;
       const outcome = await remindPublicly(env, booking, roster, headline, tz);
       if (outcome === 'failed') {
-        await env.DB.prepare(`UPDATE bookings SET ${column}_sent = 0 WHERE id = ?`)
-          .bind(booking.id).run();
+        await enqueueReminderRelease(env, booking, column, claimToken);
+        await releaseReminder(env, booking, column, claimToken);
+        failures += 1;
+      } else if (outcome === 'untracked') {
         failures += 1;
       } else if (outcome === 'uncertain' || outcome === 'refused') {
         console.log(`${column} reminder ${booking.id} ${outcome === 'refused'
-          ? 'refused by Telegram' : 'timed out, may have arrived'}; not retried`);
+          ? 'refused by Telegram' : 'delivery uncertain, may have arrived'}; not retried`);
       }
     } catch (error) {
       failures += 1;
@@ -1759,6 +2171,11 @@ async function removeExpiredBookings(env, now) {
   const { results: expired } = await env.DB.prepare(
     `SELECT * FROM bookings WHERE ends_at <= ?${scope.sql} ORDER BY chat_id, id`
   ).bind(now, ...scope.args).all();
+  // Retention also applies to groups removed from the allowlist.
+  await env.DB.prepare(
+    `UPDATE bookings SET screenshot_file_id = NULL, screenshot_kind = NULL, screenshot_chat_id = NULL
+     WHERE ends_at <= ? AND screenshot_file_id IS NOT NULL`
+  ).bind(now).run();
   const chatIds = [...new Set(expired.map((booking) => booking.chat_id))];
   let failures = 0;
   for (const chatId of chatIds) {
@@ -2196,6 +2613,8 @@ export async function runMaintenance(env, now = Date.now()) {
     // must leave the 2-hour one standing, not the day's.
     ['day reminders', () => sendDueReminders(env, now)],
     ['two-hour reminders', () => sendPreReminders(env, now)],
+    ['reminder roster retries', () => retryReminderEdits(env, now)],
+    ['private roster notices', () => retryPrivateNotices(env, now)],
     ['queued pinned refreshes', () => flushPendingRefreshes(env)],
     ['board refresh', () => refreshStaleBoards(env, now)],
     ['court start redraw', () => refreshStartedBoards(env, now)],

@@ -1,21 +1,30 @@
 import { runScheduledMaintenance } from './maintenance-schedule.js';
+import { parseBookingCompanions } from './booking-companions.js';
+import { bookingFromReceipt, receiptAttachment } from './activesg-receipt.js';
 import {
   addSlot, afterAnswer, flipOwnerGuest, flipPlusOne, kickPlayer, moveOwnSlot, seatPlayer,
-  settleSlotMove,
+  settleSlotMove, undoSlotMove,
 } from './actions.js';
 import { handleMiniAppApi } from './miniapp-api.js';
 import { rememberLedgerIdentity } from './ledger-identity.js';
 import {
-  addPlayerView, authorizeBookingChange, boardButtonName, bookingPanelView, cancelBooking,
+  addBooking, addPlayerView, authorizeBookingChange, boardButtonName, BookingConflictError, bookingPanelView, cancelBooking,
   deletePanelView, receiptView,
   deliverSightedTabNotice, managerView, plusOneView,
-  removePlayerView, restoreBoardButtons, runMaintenance, joinPickerView, updateBoard,
+  removePlayerView, restoreBoardButtons, runMaintenance, joinPickerView, refreshChatReminders, updateBoard,
+  consumeReminderRecovery,
+  notifyRosterOfChange,
+  bookingScreenshot, screenshotButton, screenshotListView,
 } from './bookings.js';
 import {
   defaultCapacity, forgetRole, isChatAdmin, isHouseholdPlayer, isOwner, knownPlayers, ownerName,
-  rememberPlayer,
+  rememberPlayer, RosterCapacityError,
 } from './players.js';
 import { allowedChats } from './scope.js';
+import { recoverSlotReceipt } from './slot-undo.js';
+import { refreshReminders } from './bookings.js';
+import { consumePrivateNoticeRecovery } from './private-notices.js';
+import { BookingParseError } from './parser.js';
 import { formatMoney } from './pricing.js';
 import {
   adjustBalance, adjustmentNote, confirmSettleMarkup, draftAdjustment, matchAccount,
@@ -25,10 +34,10 @@ import {
 import {
   answerCallback, armWebhookAnswer, botId, botUsername, DELETE_SETTLED, deleteEphemeralMessage,
   deleteMessage, editEphemeralMessage, editReplyMarkup, escapeHtml, OK_MARKUP, removePublicCopy,
-  sendMessage, setBotProfilePhoto, telegram,
+  replacePrivateButtons, sendMessage, setBotProfilePhoto, telegram,
 } from './telegram.js';
 import {
-  beginBooking, beginEditBooking, bookingIntent, dismissKeptSource, handleBookingCallback,
+  reviewReceipt, beginBooking, beginEditBooking, bookingIntent, dismissKeptSource, handleBookingCallback,
   handleBookingReply, pruneBookingDrafts,
 } from './wizard.js';
 
@@ -54,6 +63,7 @@ function helpHtml(env, chatId) {
     'Courts run <b>7am to 10pm</b>, so 9pm is the last slot.\n' +
     'No end time means one hour. If anything is missing or ambiguous, ' +
     'SquashBot asks with buttons and saves only after confirmation.\n\n' +
+    'Caption an ActiveSG screenshot <code>/book</code> or <code>/book @alice +1</code> to add it directly.\n\n' +
     `Every court holds <b>${defaultCapacity(env)} players</b> by default — tap ` +
     `${boardButtonName(env, chatId)} on the pinned board to join or leave. Group admins can open extra ` +
     'slots from <b>Manage bookings</b>.\n' +
@@ -65,6 +75,7 @@ function helpHtml(env, chatId) {
     '/debt +2 player reason — admins: add to or take off a debt\n' +
     '/debt undo — admins: remove a /debt entry made by mistake\n' +
     '/cancel ID — remove a booking\n' +
+    '/screenshots — find and view attached ActiveSG screenshots\n' +
     '/book [details] [@player or +1] — book with a player or guest';
 }
 
@@ -113,10 +124,13 @@ const boardRoutes = [
   { pattern: /^sb:delete:(\d+)(?::(r))?$/, handler: openDeleteConfirmation },
   { pattern: /^sb:cancel:(\d+)$/, handler: cancelFromPanel },
   { pattern: /^sb:keep:(\d+)$/, handler: keepFromReceipt },
+  { pattern: /^sb:screenshots$/, handler: openScreenshotList },
+  { pattern: /^sb:screenshot:(\d+)$/, handler: showBookingScreenshot },
   { pattern: /^sb:join$/, handler: openJoinPicker },
   { pattern: /^sb:(?:close|ok)(?::(\d+))?$/, handler: dismissTapped },
   { pattern: /^sb:full:(\d+)$/, handler: fullCourtToast },
   { pattern: /^sb:(join|leave|tap):(\d+)$/, handler: moveSlot },
+  { pattern: /^sb:undo:([A-Za-z0-9_-]{1,48})$/, handler: undoSlot },
   // The head count comes before the slug and is a bare 1 or 2, which is what
   // keeps this apart from the picker's own :h1 / :h2 rows — a slug can start
   // with anything, so the digit has to be matched first and anchored.
@@ -350,6 +364,16 @@ async function answerAndRedraw(env, callback, result, view, later) {
 async function moveSlot(env, callback, match) {
   const chatId = callback.message.chat.id;
   const result = await moveOwnSlot(env, chatId, Number(match[2]), callback.from, match[1]);
+  return confirmSlotMove(env, callback, result);
+}
+
+async function undoSlot(env, callback, match) {
+  const result = await undoSlotMove(env, callback.message.chat.id, match[1], callback.from);
+  return confirmSlotMove(env, callback, result);
+}
+
+async function confirmSlotMove(env, callback, result) {
+  const chatId = callback.message.chat.id;
   if (!result.changed) {
     await answerCallback(env, callback.id, result.message, true);
     return;
@@ -361,13 +385,15 @@ async function moveSlot(env, callback, match) {
   // which read as a tap that did nothing. The roster's private notices
   // carry the fuller story; the toast only confirms the slot moved.
   await answerCallback(env, callback.id, result.message);
-  // The tapper's own list (Join turning into Leave) is the visible change, so
-  // it is redrawn before the notices and the board rather than after them.
+  // Confirm in the tapped private panel, with Undo, rather than leaving a
+  // changed list and relying on a second ephemeral message being noticed.
   const later = afterAnswer();
   try {
     await settleSlotMove(env, chatId, result, callback.from,
-      { callbackQueryId: callback.id, defer: later.defer });
-    await refreshJoinPicker(env, callback);
+      { callbackQueryId: callback.id, defer: later.defer,
+        panelId: callback.message.ephemeral_message_id,
+        confirmActor: callback.message.ephemeral_message_id
+          ? (view) => showPanel(env, callback, view) : null });
   } finally {
     await later.drain();
   }
@@ -519,6 +545,96 @@ async function sendCommandNote(env, msg, html, options = {}) {
   return delivery;
 }
 
+async function showBookingScreenshot(env, callback, match) {
+  const chatId = callback.message.chat.id;
+  const screenshot = await bookingScreenshot(env, chatId, Number(match[1]), callback.from, {
+    includeImage: !env.MINI_APP_URL,
+  });
+  if (!screenshot) {
+    await answerCallback(env, callback.id, 'This screenshot is unavailable to you.', true);
+    return;
+  }
+  const button = screenshotButton(env, chatId, screenshot.id);
+  if (button.url) return upgradeScreenshotButton(env, callback, button);
+  if (env.MINI_APP_URL) {
+    await answerCallback(env, callback.id, 'The screenshot viewer is unavailable right now.', true);
+    return;
+  }
+  return sendPrivateScreenshot(env, callback, screenshot);
+}
+
+// Upgrade the tapped button on old receipts without changing cancel controls.
+async function upgradeScreenshotButton(env, callback, button) {
+  const chatId = callback.message.chat.id;
+  const userId = callback.from.id;
+  const { ephemeral_message_id: privateId, reply_markup: markup } = callback.message;
+  if (privateId && markup?.inline_keyboard?.some(row => row.some(b => b.callback_data === callback.data))) {
+    const rows = markup.inline_keyboard.map(row => row.map(b =>
+      b.callback_data === callback.data ? { ...button, text: b.text } : b));
+    const edited = await replacePrivateButtons(env, chatId, userId, privateId, { inline_keyboard: rows });
+    // A stale client may have missed an earlier edit. If Telegram says
+    // "not modified", send a fresh link instead of asking for another tap.
+    if (edited.ok) {
+      await answerCallback(env, callback.id, 'Button updated. Tap it again to open the screenshot.', true);
+      return;
+    }
+  }
+  const delivery = await sendPrivatePanel(env, callback, {
+    html: 'Open your court receipt in SquashBot.',
+    replyMarkup: { inline_keyboard: [[button], ...OK_MARKUP.inline_keyboard] },
+  });
+  await answerCallback(env, callback.id, delivery.status === 'private'
+    ? 'Tap View screenshot in the new private message.' : 'Open Screenshots on the pinned court schedule.', true);
+}
+
+async function sendPrivateScreenshot(env, callback, screenshot) {
+  const chatId = callback.message.chat.id;
+  const userId = callback.from.id;
+  // Callback-only delivery has no public chat or DM destination. Telegram
+  // derives the viewer and group from the tap, even for a private picker.
+  const form = new FormData();
+  form.set('photo', new Blob([new Uint8Array(screenshot.jpeg)], { type: 'image/jpeg' }), 'court.jpg');
+  form.set('ephemeral_message_parameters', JSON.stringify({ callback_query_id: callback.id }));
+  form.set('protect_content', 'true');
+  form.set('reply_markup', JSON.stringify(OK_MARKUP));
+  const sent = await telegram(env, 'sendPhoto', form, { timeoutMs: 7000 });
+  const id = sent.result?.ephemeral_message_id;
+  if (!sent.ok || !id) {
+    if (sent.result?.message_id && sent.result.chat?.id === chatId) {
+      await removePublicCopy(env, chatId, sent.result.message_id);
+    }
+    await answerCallback(env, callback.id, 'Could not open the private screenshot. Please try again.', true);
+    return;
+  }
+  try {
+    const saved = await env.DB.prepare(
+      `INSERT INTO sent_messages
+       (chat_id, receiver_user_id, message_id, is_ephemeral, delete_after, created_at, booking_id)
+       SELECT ?, ?, ?, 1, ends_at, ?, id FROM bookings
+       WHERE id = ? AND screenshot_chat_id = ? AND ends_at > ?`
+    ).bind(chatId, userId, id, Date.now(), screenshot.id, chatId, Date.now()).run();
+    if (!saved.meta.changes) throw new Error('Booking changed');
+  } catch {
+    const removed = await deleteEphemeralMessage(env, chatId, userId, id).catch(() => null);
+    if (!removed?.ok) {
+      await env.DB.prepare(
+        `INSERT INTO sent_messages
+         (chat_id, receiver_user_id, message_id, is_ephemeral, delete_after, created_at, booking_id)
+         VALUES (?, ?, ?, 1, ?, ?, ?)`
+      ).bind(chatId, userId, id, Date.now(), Date.now(), screenshot.id).run()
+        .catch(() => console.log('Could not queue private photo removal'));
+    }
+    await answerCallback(env, callback.id, 'Could not schedule screenshot removal. Please try again.', true);
+    return;
+  }
+  await answerCallback(env, callback.id, 'Only you can see this screenshot.');
+}
+
+async function openScreenshotList(env, callback) {
+  await showPanel(env, callback, await screenshotListView(env, callback.message.chat.id, callback.from));
+  await answerCallback(env, callback.id);
+}
+
 function editSucceeded(result) {
   return result.ok
     || String(result.description || '').includes('message is not modified');
@@ -536,7 +652,9 @@ async function showPanel(env, callback, view) {
       env, chatId, callback.from.id, ephemeralId, view.html, view.replyMarkup
     );
     if (!editSucceeded(edited)) {
-      throw new Error(`Could not update private panel: ${edited.description || 'unknown Telegram error'}`);
+      const error = new Error(`Could not update private panel: ${edited.description || 'unknown Telegram error'}`);
+      error.ambiguous = Boolean(edited.transportError);
+      throw error;
     }
     return edited;
   }
@@ -548,26 +666,6 @@ async function showPanel(env, callback, view) {
     throw new Error(`Could not deliver private panel (${delivery.status})${removal}`);
   }
   return delivery.sent;
-}
-
-// The court list is a private message to one person, so it is edited in place
-// through the ephemeral API. Taps that arrive from anywhere else are left alone.
-async function refreshJoinPicker(env, callback) {
-  const ephemeralId = callback.message && callback.message.ephemeral_message_id;
-  if (!ephemeralId) return;
-  const chatId = callback.message.chat.id;
-  // The promise overlaps the picker's reads, exactly as the sb:join open does.
-  const view = await joinPickerView(
-    env, chatId, callback.from, isChatAdmin(env, chatId, callback.from)
-  );
-  const edited = await editEphemeralMessage(
-    env, chatId, callback.from.id, ephemeralId,
-    view ? view.html : '🎾 <i>Nothing left to join.</i>',
-    view ? view.replyMarkup : { inline_keyboard: [] }
-  );
-  if (!editSucceeded(edited)) {
-    throw new Error(`Could not refresh private court list: ${edited.description || 'unknown Telegram error'}`);
-  }
 }
 
 async function dismissMessage(env, callback) {
@@ -964,7 +1062,14 @@ async function clearSentMessage(env, msg, kind = 'booking message') {
   const description = String(deleted.description || '');
   if (/message.*not found|MESSAGE_NOT_FOUND|MESSAGE_ID_INVALID/i.test(description)) return;
   const code = deleted.error_code;
-  if (!Number.isInteger(code) || code === 429 || code >= 500) return;
+  if (!Number.isInteger(code) || code === 429 || code >= 500) {
+    if (kind === 'booking screenshot') {
+      await sendCommandNote(env, msg,
+        '⚠️ I could not confirm removal. If the image is still visible in the group, please delete it.',
+        { replyToEphemeral: null });
+    }
+    return;
+  }
   await sendCommandNote(env, msg,
     `⚠️ Your ${kind} is still in the group — I need the ` +
     '<b>Delete Messages</b> admin right to clear it.',
@@ -984,13 +1089,12 @@ export async function handleUpdate(env, update, { identities = null } = {}) {
   }
 }
 
-// Whose identity an update records: the tapper, or the sender of a text
-// message — exactly the updates dispatchUpdate remembers somebody for.
-function updateSender(update) {
+// Record the tapper or the sender of a text or receipt command.
+function updateSender(env, update) {
   const callback = update && update.callback_query;
   if (callback) return callback.message ? { chat: callback.message.chat, from: callback.from } : null;
   const msg = update && update.message;
-  if (!msg || !msg.text || !msg.chat || msg.pinned_message
+  if (!msg || !(msg.text || receiptAttachment(msg, env)) || !msg.chat || msg.pinned_message
     || msg.left_chat_member || msg.new_chat_members) return null;
   return { chat: msg.chat, from: msg.from };
 }
@@ -1007,7 +1111,7 @@ function rememberSender(env, chat, from) {
 // settles to the error rather than rejecting, so a failure surfaces where the
 // handler waits for it instead of as an unhandled rejection in between.
 export function startIdentityWrites(env, update) {
-  const sender = updateSender(update);
+  const sender = updateSender(env, update);
   if (!sender || !allowedChats(env).includes(Number(sender.chat.id))) return null;
   return rememberSender(env, sender.chat, sender.from).then(() => null, (error) => error);
 }
@@ -1035,6 +1139,45 @@ async function noticeSighting(env, update) {
     await deliverSightedTabNotice(env, source.chat.id, source.from);
   } catch (error) {
     console.log(`Sighted tab notice failed: ${error.stack || error}`);
+  }
+}
+
+async function bookReceipt(env, msg, attachment, captionArgs, identities) {
+  // Start removal before recognition, even when AI or the identity read fails.
+  const removal = isPublicMessage(msg) && clearSentMessage(env, msg, 'booking screenshot');
+  try {
+    await settleIdentities(env, msg.chat, msg.from, identities);
+    // Keep offsets relative to Telegram's original caption, even when the
+    // owner omitted /book or the command included the bot's username.
+    const args = attachment.command ? captionArgs : (msg.caption || '').trim();
+    const { details, companions, guestCount } = parseBookingCompanions(args, msg);
+    const invalidArgs = attachment.command && /[^\s,.;!]/.test(details);
+    if (invalidArgs || guestCount > 1 || /(^|[\s,])(?:\+\d|@)/.test(details)) {
+      throw new BookingParseError('Use player tags and at most one guest, for example /book @alice +1.');
+    }
+    const { booking, jpeg, details: crop, review } = await bookingFromReceipt(env, attachment);
+    if (review) {
+      await reviewReceipt(env, msg, booking, companions, review, jpeg);
+      return;
+    }
+    await addBooking(env, msg.chat.id, booking, msg.from, 'ActiveSG screenshot', {
+      companions,
+      screenshot: jpeg,
+      screenshotNote: crop.hasName ? '' : '⚠️ Crop missing booker’s name.',
+    });
+  } catch (error) {
+    if (error instanceof BookingConflictError) {
+      await sendCommandNote(env, msg, 'That court and time overlap a booking already on the board.');
+    } else if (error instanceof RosterCapacityError) {
+      await sendCommandNote(env, msg,
+        '⚠️ No booking added. The players and guest exceed the court capacity. Resend with fewer players.');
+    } else if (error instanceof BookingParseError) {
+      await sendCommandNote(env, msg, '⚠️ No booking added. ' + escapeHtml(error.message));
+    } else {
+      throw error;
+    }
+  } finally {
+    await removal;
   }
 }
 
@@ -1086,8 +1229,9 @@ async function dispatchUpdate(env, update, identities = null) {
     if (chatAllowed(env, msg.chat)) await deleteMessage(env, msg.chat.id, msg.message_id);
     return;
   }
-  if (!msg || !msg.text || !chatAllowed(env, msg.chat)) return;
-  const text = msg.text.trim();
+  const attachment = !msg?.text && receiptAttachment(msg, env);
+  if (!(msg?.text || attachment) || !chatAllowed(env, msg.chat)) return;
+  const text = attachment ? (attachment.command || '/book') : msg.text.trim();
   // Set once the original has been cleared, so a failure further down can hand
   // the wording back rather than leaving the sender with nothing to retype from.
   let clearedText = null;
@@ -1095,8 +1239,10 @@ async function dispatchUpdate(env, update, identities = null) {
   let clearCommand = Promise.resolve();
 
   try {
-    await settleIdentities(env, msg.chat, msg.from, identities);
-    if (await handleBookingReply(env, msg)) return;
+    if (!attachment) {
+      await settleIdentities(env, msg.chat, msg.from, identities);
+      if (await handleBookingReply(env, msg)) return;
+    }
     if (!text.startsWith('/')) {
       // The original message goes as soon as its private form opens: the form
       // quotes it ("From: …"), so a misread booking can still be checked
@@ -1137,16 +1283,23 @@ async function dispatchUpdate(env, update, identities = null) {
     const mention = match[2] || null;
     const args = match[3].trim();
     const knownCommands = new Set([
-      'start', 'help', 'book', 'courts', 'cancel', 'tab', 'debt',
+      'start', 'help', 'book', 'courts', 'cancel', 'tab', 'debt', 'screenshots',
     ]);
-    // A command addressed @another_bot is theirs, not this bot's — including
-    // a /cancel or a /debt that happens to share a name. The username is one
-    // getMe per isolate, asked for only when a mention is present; when the
-    // lookup fails the command is answered as before, since a bot ignoring
-    // its own commands reads as dead and answering a stranger's is only noise.
+    // Only process a command when its explicit recipient is verified.
     if (mention) {
       const me = await botUsername(env);
-      if (me && mention.slice(1).toLowerCase() !== me) return;
+      const target = mention.slice(1).toLowerCase();
+      if (!me && attachment) {
+        // A configured Mini App link is a hint for warning the sender, never
+        // authority to delete an upload that could be for another bot.
+        const configured = /^https:\/\/t\.me\/(\w+)(?:\/|$)/i.exec(env.MINI_APP_URL || '');
+        if (configured?.[1].toLowerCase() === target) {
+          await sendCommandNote(env, msg, '⚠️ No booking added. I couldn’t verify the bot name. ' +
+            'Your photo may still be visible. Delete it and resend with /book.');
+        }
+        return;
+      }
+      if (!me || target !== me) return;
     }
     // A command the bot does not know used to get silence, which reads exactly
     // like a broken bot.
@@ -1179,6 +1332,10 @@ async function dispatchUpdate(env, update, identities = null) {
       return;
     }
     if (command === 'book') {
+      if (attachment) {
+        await bookReceipt(env, msg, attachment, args, identities);
+        return;
+      }
       let opened = null;
       // Like a typed booking, "/book <details>" goes as soon as the form opens,
       // which quotes it.
@@ -1190,6 +1347,11 @@ async function dispatchUpdate(env, update, identities = null) {
           await clearSentMessage(env, msg, 'command');
         }
       }
+      return;
+    }
+    if (command === 'screenshots') {
+      const [view] = await Promise.all([screenshotListView(env, msg.chat.id, msg.from), clearCommand]);
+      await sendCommandNote(env, msg, view.html, { replyMarkup: view.replyMarkup });
       return;
     }
     // Both refresh commands answer even when nothing changed: a command whose
@@ -1498,6 +1660,7 @@ export default {
       // the menu.
       const memberCommands = [
         { command: 'book', description: 'Add a court booking' },
+        { command: 'screenshots', description: 'Find and view booking screenshots' },
         { command: 'courts', description: 'Show or refresh the pinned court board' },
         { command: 'tab', description: 'Show or refresh the pinned money tab' },
         { command: 'help', description: 'Show examples' },
@@ -1535,13 +1698,14 @@ export default {
         try {
           await updateBoard(env, Number(chatId));
           await updateTab(env, Number(chatId));
+          await refreshChatReminders(env, Number(chatId));
           return `${chatId}: ok`;
         } catch (error) {
           console.log(`Refresh for chat ${chatId} failed: ${error.stack || error}`);
           return `${chatId}: failed (${error.message})`;
         }
       }));
-      return new Response(`Refreshed board and tab — ${outcomes.join('; ')}`);
+      return new Response(`Refreshed board, tab and reminders — ${outcomes.join('; ')}`);
     }
 
     if (url.pathname === '/profile-photo') {
@@ -1554,6 +1718,10 @@ export default {
       });
     }
 
+    if (url.pathname !== '/') return new Response('not found', { status: 404 });
+    if (!['GET', 'HEAD'].includes(request.method)) {
+      return new Response('method not allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+    }
     // The root is a health check, not a greeting: the maintenance heartbeat
     // is the one signal that proves the cron and the database both work, so
     // a dumb uptime pinger watching this URL catches a dead bot in minutes.
@@ -1593,5 +1761,23 @@ export default {
          ON CONFLICT(id) DO UPDATE SET beat_at = excluded.beat_at`
       ).bind(Date.now()).run();
     })());
+  },
+
+  async queue(batch, env) {
+    for (const message of batch.messages) {
+      try {
+        if (message.body?.type === 'slot-receipt') {
+          await recoverSlotReceipt(env, message.body, notifyRosterOfChange, refreshReminders, updateBoard);
+        } else if (String(message.body?.type || '').startsWith('private-notice-')) {
+          await consumePrivateNoticeRecovery(env, message.body, notifyRosterOfChange);
+        } else {
+          await consumeReminderRecovery(env, message.body);
+        }
+        message.ack();
+      } catch (error) {
+        console.log(`Recovery job ${message.id} failed: ${error.stack || error}`);
+        message.retry({ delaySeconds: 60 });
+      }
+    }
   },
 };

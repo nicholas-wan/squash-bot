@@ -3,10 +3,29 @@ import worker, { handleUpdate } from '../src/index.js';
 import { restoreBoardButtons } from '../src/bookings.js';
 import { miniAppLink } from '../src/miniapp-link.js';
 import { signInitData, verifyInitData } from '../src/miniapp-auth.js';
+import { d1, schemaDb } from './d1.js';
 import { clearAdminCache } from '../src/players.js';
+import { d1, schemaDb } from './d1.js';
 
 const TOKEN = 'test-token';
 const CHAT = -123456789;
+const integrationDbs = [];
+afterEach(() => { for (const sql of integrationDbs.splice(0)) sql.close(); });
+
+function notificationDb() {
+  const sql = schemaDb(), booking = futureBooking();
+  integrationDbs.push(sql);
+  sql.prepare(`INSERT INTO bookings(id,chat_id,court,starts_at,ends_at,reminder_at,
+    pre_reminder_at,capacity,created_by_user_id,created_by_name,created_at)
+    VALUES(3,?,'4',?,?,?,?,3,9,'@admin',?)`).run(CHAT, booking.starts_at, booking.ends_at,
+    booking.reminder_at, booking.starts_at - 7200000, Date.now());
+  sql.prepare(`INSERT INTO booking_players(booking_id,chat_id,user_id,slug,name,created_at)
+    VALUES(3,?,7,'u7','Nick',?)`).run(CHAT, Date.now());
+  sql.prepare(`INSERT INTO ledger(chat_id,slug,user_id,name,amount_cents,created_at)
+    VALUES(?,'@bo',42,'@bo',100,?)`).run(CHAT, Date.now());
+  sql.prepare('INSERT INTO settings(chat_id,board_message_id) VALUES(?,55)').run(CHAT);
+  return { sql, DB: d1(sql) };
+}
 
 // Launch data the way Telegram hands it to the page: a query string whose hash
 // is signed with the bot's token.
@@ -119,6 +138,40 @@ describe('Mini App API', () => {
     clearAdminCache();
   });
 
+  it('restricts the signed screenshots list and JPEG to the original group, booker or admin until expiry', async () => {
+    const sql = schemaDb();
+    try {
+      const b = futureBooking();
+      sql.prepare(`INSERT INTO bookings(id,chat_id,court,starts_at,ends_at,reminder_at,pre_reminder_at,
+        created_at,created_by_user_id,screenshot_file_id,screenshot_chat_id,screenshot_kind)
+        VALUES (3,?,'4',?,?,?,?,?,7,'crop:v1',?,'photo')`)
+        .run(CHAT, b.starts_at, b.ends_at, b.reminder_at, b.reminder_at, Date.now(), CHAT);
+      sql.exec("INSERT INTO booking_screenshot_crops VALUES (3, X'FFD8FFD9')");
+      const config = env(d1(sql), { ALLOWED_CHATS: CHAT + ',-888', DATA_CHAT_ID: String(CHAT) });
+      const read = async (id, path = 'screenshots', group = CHAT) => worker.fetch(apiRequest(path,
+        await initData({ start_param: 'g' + group + '_screenshots_3', user: JSON.stringify({ id, first_name: 'Player' }) })
+      ), config);
+      stubTelegram([]);
+      expect((await (await read(7)).json()).entries).toMatchObject([{ id: 3 }]);
+      expect((await (await read(8)).json()).entries).toEqual([]);
+      expect((await read(8, 'screenshots/3')).status).toBe(404);
+      expect((await read(7, 'screenshots/3', -888)).status).toBe(404);
+      const response = await read(7, 'screenshots/3');
+      expect(response.headers.get('Cache-Control')).toContain('no-store');
+      expect(response.headers.get('Content-Type')).toBe('image/jpeg');
+      expect(Number(response.headers.get('X-Remaining-Ms'))).toBeGreaterThan(0);
+      expect([...new Uint8Array(await response.arrayBuffer())]).toEqual([255,216,255,217]);
+      stubTelegram([], { member: 'administrator' });
+      expect((await read(8, 'screenshots/3')).status).toBe(200);
+      stubTelegram([], { member: 'left' });
+      expect((await read(8, 'screenshots/3')).status).toBe(403);
+      stubTelegram([]);
+      sql.exec('UPDATE bookings SET ends_at = 1');
+      expect((await read(7, 'screenshots/3')).status).toBe(404);
+      expect((await (await read(7)).json()).entries).toEqual([]);
+    } finally { sql.close(); }
+  });
+
   it('turns away a request Telegram did not sign', async () => {
     stubTelegram([]);
     const response = await worker.fetch(apiRequest('courts', null), env(bookingDb(futureBooking())));
@@ -165,23 +218,27 @@ describe('Mini App API', () => {
 
   it('lets a member join, tells the court, and redraws the board', async () => {
     const requests = [];
-    const ran = [];
+    const db = notificationDb();
     stubTelegram(requests, { member: 'member' });
     const response = await worker.fetch(
       apiRequest('court/3/join',
         await initData({ user: JSON.stringify({ id: 8, username: 'sam', first_name: 'Sam' }) }), {}),
-      env(bookingDb(futureBooking(), { ran }))
+      env(db.DB)
     );
     const body = await response.json();
     expect(body.ok).toBe(true);
     expect(body.message).toBe('You are in.');
     expect(body.courts).toHaveLength(1);
-    expect(ran.some((sql) => sql.startsWith('INSERT OR IGNORE INTO booking_players'))).toBe(true);
+    expect(db.sql.prepare('SELECT user_id FROM booking_players WHERE booking_id=3 AND user_id=8').get())
+      .toEqual({ user_id: 8 });
     const sent = requests.filter((r) => r.url.endsWith('/sendMessage'));
-    // Nick, already on it, hears; Sam has the app's own toast instead of a
-    // private message nothing was tapped to receive.
+    // Both the court and the actor hear it. Real token-backed Undo is covered
+    // with transactional SQLite in slot-confirmations.test.js.
     expect(sent.find((r) => r.body.ephemeral_message_parameters?.receiver_user_id === 7).body.text).toContain('joined');
-    expect(sent.some((r) => r.body.ephemeral_message_parameters?.receiver_user_id === 8)).toBe(false);
+    const receipt = sent.find((r) => r.body.ephemeral_message_parameters?.receiver_user_id === 8);
+    expect(receipt.body.text).toContain('You are on');
+    expect(receipt.body.reply_markup.inline_keyboard.flat().some((button) => button.text === '👍 OK'))
+      .toBe(true);
     expect(requests.some((r) => r.url.endsWith('/editMessageText') && r.body.message_id === 55))
       .toBe(true);
   });
@@ -200,17 +257,18 @@ describe('Mini App API', () => {
 
   it('seats a player with the chat panel’s notices and board refresh', async () => {
     const requests = [];
-    const ran = [];
+    const db = notificationDb();
     stubTelegram(requests);
     const response = await worker.fetch(
-      apiRequest('court/3/seat', await initData(), { slug: '@bo', heads: 1 }),
-      env(bookingDb(futureBooking(), { ran }))
+      apiRequest('court/3/seat', await initData(), { slug: 'u42', heads: 1 }),
+      env(db.DB)
     );
     const body = await response.json();
     expect(body.ok).toBe(true);
-    expect(body.message).toContain('@bo is on this court');
+    expect(body.message, JSON.stringify(body)).toContain('@bo is on this court');
     expect(body.court.id).toBe(3);
-    expect(ran.some((sql) => sql.startsWith('INSERT OR IGNORE INTO booking_players'))).toBe(true);
+    expect(db.sql.prepare('SELECT user_id FROM booking_players WHERE booking_id=3 AND user_id=42').get())
+      .toEqual({ user_id: 42 });
     // The seated player hears it, and the pinned board is redrawn.
     expect(requests.some((r) => r.url.endsWith('/sendMessage') && r.body.ephemeral_message_parameters?.receiver_user_id === 42))
       .toBe(true);

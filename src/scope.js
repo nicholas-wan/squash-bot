@@ -12,6 +12,10 @@ export function sharingData(env) {
   return Number.isFinite(shared) && shared !== 0 ? shared : null;
 }
 
+// Clean up private views and older direct copies even after a group is removed.
+export const SCREENSHOT_VIEW = '(is_ephemeral = 1 AND booking_id IS NOT NULL AND reminder_head IS NULL)';
+export const DIRECT_MESSAGE = '(is_ephemeral = 0 AND chat_id > 0 AND receiver_user_id = chat_id)';
+
 // Where a booking, player, ledger, or audit row lives.
 export function dataChatId(env, chatId) {
   return sharingData(env) || chatId;

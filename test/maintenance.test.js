@@ -64,7 +64,7 @@ it('still puts new charges on the pinned tab when the board cannot be edited', a
     ? { ok: false, description: 'Too Many Requests: retry after 5' } : null);
   await runMaintenance(env, now);
   const tab = requests.find((request) => request.method === 'sendMessage'
-    && String(request.text).includes('Squash tab'));
+    && String(request.text).includes('💰 <b>Tab</b>'));
   expect(tab).toBeDefined();
   expect(db.prepare('SELECT tab_message_id FROM settings WHERE chat_id = -123').get().tab_message_id)
     .not.toBeNull();
@@ -242,5 +242,5 @@ it('brings the pinned tab up to date when a retried charge has nothing new to wr
     VALUES (-123, 'u5', 5, 'Player', 600, 1, 'Court 4', ?)`).run(now - HOUR);
   await runMaintenance(env, now);
   expect(requests.some((request) => request.method === 'sendMessage'
-    && String(request.text).includes('Squash tab'))).toBe(true);
+    && String(request.text).includes('💰 <b>Tab</b>'))).toBe(true);
 });

@@ -1,6 +1,7 @@
-import { allowedChats, sharingData } from './scope.js';
+import { DIRECT_MESSAGE, SCREENSHOT_VIEW, allowedChats, sharingData } from './scope.js';
 import { getTimezone, tabNoticeFallbackDay } from './settings.js';
 import { localParts, zonedEpoch } from './time.js';
+import { nextPrivateNoticeDue } from './private-notices.js';
 
 const MINUTE = 60000;
 const nextTick = now => (Math.floor(now / MINUTE) + 1) * MINUTE;
@@ -41,6 +42,7 @@ export async function nextMaintenanceDue(env, now) {
       SELECT * FROM bookings WHERE chat_id IN (${ids})
     ) SELECT
       (SELECT MIN(ends_at) FROM scoped) AS ends_due,
+      (SELECT MIN(ends_at) FROM bookings WHERE screenshot_file_id IS NOT NULL) AS crop_due,
       (SELECT MIN(starts_at) FROM scoped WHERE starts_at > ?) AS starts_due,
       (SELECT MIN(reminder_at) FROM scoped b WHERE starts_at > ? AND reminder_sent = 0
         AND (NOT EXISTS (SELECT 1 FROM booking_players p WHERE p.booking_id = b.id)
@@ -50,8 +52,13 @@ export async function nextMaintenanceDue(env, now) {
         AND (NOT EXISTS (SELECT 1 FROM booking_players p WHERE p.booking_id = b.id)
           OR EXISTS (SELECT 1 FROM booking_players p WHERE p.booking_id = b.id AND p.pre_reminder_sent = 0
             AND p.created_at <= b.pre_reminder_at))) AS pre_due,
-      (SELECT MIN(delete_after) FROM sent_messages WHERE chat_id IN (${ids})) AS cleanup_due,
+      (SELECT MIN(delete_after) FROM sent_messages WHERE chat_id IN (${ids}) OR ${DIRECT_MESSAGE} OR ${SCREENSHOT_VIEW}) AS cleanup_due,
+      (SELECT MIN(MAX(m.reminder_retry_at, m.reminder_edit_until)) FROM sent_messages m JOIN scoped b ON b.id = m.booking_id
+        WHERE m.chat_id IN (${refreshIds}) AND b.chat_id = COALESCE(?, m.chat_id)
+          AND m.reminder_head IS NOT NULL
+          AND m.reminder_revision > m.reminder_synced_revision AND m.delete_after > ?) AS reminder_edit_due,
       (SELECT MIN(created_at) + 86400000 FROM booking_drafts) AS draft_due,
+      (SELECT MIN(expires_at) FROM receipt_review_crops) AS review_due,
       (SELECT MIN(?) FROM pending_refreshes WHERE chat_id IN (${refreshIds})) AS refresh_due,
       (SELECT MIN(last_attempt_at) + 300000 FROM monthly_notice_deliveries
         WHERE (${monthlyScopes.join(' OR ') || '0'})
@@ -59,16 +66,18 @@ export async function nextMaintenanceDue(env, now) {
             OR (status = 'pending' AND last_error LIKE 'Telegram delivery%'))) AS monthly_due,
       (SELECT MIN(lease_until) FROM availability_notices
         WHERE chat_id IN (${ids}) AND lease_until > ?) AS lease_due`)
-    .bind(...scope, now, now, now, ...scope, nextTick(now), ...chats,
+    .bind(...scope, now, now, now, ...scope, ...chats, sharingData(env), now, nextTick(now), ...chats,
       ...monthlyArgs, ...scope, now).first();
   deadlines.push(...Object.values(row || {}).filter(value => value != null));
+  const noticeDue = await nextPrivateNoticeDue(env);
+  if (noticeDue != null) deadlines.push(noticeDue);
   // Preserve future deadlines even if less than a minute away. Only overdue
   // work gets a retry boundary; cron jitter must not add a whole extra minute.
   return Math.min(...deadlines.map(due => due <= now ? nextTick(now) : due), now + 86400000);
 }
 
 export async function runScheduledMaintenance(env, maintain, prune, now = Date.now()) {
-  const configKey = JSON.stringify(['v2', env.ALLOWED_CHATS, env.DATA_CHAT_ID, env.DEFAULT_TIMEZONE]);
+  const configKey = JSON.stringify(['v5', env.ALLOWED_CHATS, env.DATA_CHAT_ID, env.DEFAULT_TIMEZONE]);
   const state = await env.DB.prepare('SELECT * FROM maintenance_schedule WHERE id = ?').bind(1).first();
   if (state?.config_key === configKey && state.next_due > now) {
     return { ok: true, failures: [], skipped: true, nextDue: state.next_due };

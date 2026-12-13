@@ -1,9 +1,10 @@
 import {
   addSlot, afterAnswer, flipOwnerGuest, flipPlusOne, kickPlayer, moveOwnSlot, seatPlayer, settleSlotMove,
+  undoSlotMove,
 } from './actions.js';
 import {
   addBooking, authorizeBookingChange, BookingConflictError, BOOKING_CHANGED, BOOKING_STARTED,
-  cancelBooking,
+  cancelBooking, bookingScreenshot, screenshotEntries,
   courtDetail, courtList, getTimezone, updateBooking,
 } from './bookings.js';
 import { courtName, compactTimeRange, shortDate } from './format.js';
@@ -41,9 +42,9 @@ function json(body, status = 200) {
   });
 }
 
-// "g-1001234567890", optionally "_b42" for a link straight to one court.
+// Only allow known destinations from miniAppLink in a configured group.
 function chatFromStartParam(env, startParam) {
-  const match = String(startParam).match(/^g(-?\d+)(?:_b\d+|_tab)?$/);
+  const match = String(startParam).match(/^g(-?\d+)(?:_b\d+|_tab|_screenshots(?:_\d+)?)?$/);
   if (!match) return null;
   const chatId = Number(match[1]);
   return allowedChats(env).includes(chatId) ? chatId : null;
@@ -118,15 +119,26 @@ async function savedReply(env, chatId, bookingId, user, admin, message) {
 }
 
 // A member's own slot. The reply is the whole list again, since that is the
-// screen it was tapped on. The roster hears it as from the chat button; the
-// member's own copy is skipped, because the app has just said it on screen.
+// screen it was tapped on. The actor also gets the private receipt with Undo;
+// a short on-screen toast alone is too easy to miss when closing the app.
 // The notices and the board follow the reply when the runtime lets them.
-async function slotReply(env, chatId, bookingId, user, admin, action, defer) {
-  const result = await moveOwnSlot(env, chatId, bookingId, user, action);
-  if (result.changed) await settleSlotMove(env, chatId, result, user, { tellActor: false, defer });
+async function slotReply(env, chatId, bookingId, user, admin, action, defer, token) {
+  const result = action === 'undo'
+    ? await undoSlotMove(env, chatId, token, user, bookingId)
+    : await moveOwnSlot(env, chatId, bookingId, user, action);
+  if (result.changed) await settleSlotMove(env, chatId, result, user, { defer });
+  let listing;
+  try {
+    listing = await courtList(env, chatId, { viewer: user, admin });
+  } catch (error) {
+    // The move and its Undo receipt are already committed. A failed drawing
+    // must not turn a saved Join/Leave into a misleading "try again" error.
+    console.log(`Court list after slot move failed: ${error.stack || error}`);
+    listing = { refreshRequired: true };
+  }
   return json({
-    ok: result.changed, message: result.message,
-    ...(await courtList(env, chatId, { viewer: user, admin })),
+    ok: result.changed, message: result.message, status: result.status, undo: result.undo || null,
+    ...listing,
   });
 }
 
@@ -135,11 +147,23 @@ const wanted = (body) => (typeof body.on === 'boolean' ? body.on : undefined);
 // A route marked member is open to anyone in the group, as the private 🙋 Join
 // list is; every other one is refused to a member before its handler runs.
 const routes = [
+  ['GET', /^screenshots$/, async ({ env, chatId, user, admin }) => json({
+    ok: true, entries: await screenshotEntries(env, chatId, user, Date.now(), admin),
+  }), { member: true }],
+  ['GET', /^screenshots\/(\d+)$/, async ({ env, chatId, match, user, admin }) => {
+    const image = await bookingScreenshot(env, chatId, Number(match[1]), user, { verifiedAdmin: admin });
+    const remaining = image && image.ends_at - Date.now();
+    if (!image || remaining <= 0) return json({ ok: false, message: 'Screenshot unavailable.' }, 404);
+    return new Response(new Uint8Array(image.jpeg), { headers: {
+      'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff', 'X-Remaining-Ms': String(remaining),
+    } });
+  }, { member: true }],
   ['GET', /^courts$/, async ({ env, chatId, user, admin }) => json({
     ok: true, ...(await courtList(env, chatId, { viewer: user, admin })),
   }), { member: true }],
-  ['POST', /^court\/(\d+)\/(join|leave)$/, async ({ env, chatId, match, user, admin, defer }) =>
-    slotReply(env, chatId, Number(match[1]), user, admin, match[2], defer), { member: true }],
+  ['POST', /^court\/(\d+)\/(join|leave|undo)$/, async ({ env, chatId, match, body, user, admin, defer }) =>
+    slotReply(env, chatId, Number(match[1]), user, admin, match[2], defer, body.token), { member: true }],
   ['GET', /^court\/(\d+)$/, async ({ env, chatId, match, user }) => {
     const court = await courtDetail(env, chatId, Number(match[1]), user);
     return court
@@ -353,7 +377,8 @@ async function miniAppReply(request, env, path, now, defer) {
     // another isolate — and that lookup runs beside the body read.
     const bodyRead = method === 'POST' ? readBody(request) : null;
     const roleRead = chatRole(env, chatId, user,
-      method === 'POST' ? { maxAgeMs: ROLE_FRESH_MS } : {});
+      path.startsWith('screenshots') ? { maxAgeMs: 0 }
+        : method === 'POST' ? { maxAgeMs: ROLE_FRESH_MS } : {});
     // Start the opening screen's reads beside Telegram. Nothing is returned
     // until membership is confirmed, and the admin-only lookups await it.
     const listRead = method === 'GET' && path === 'courts'

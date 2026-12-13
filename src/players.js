@@ -1,5 +1,7 @@
 import { dataChatId } from './scope.js';
 import { telegram } from './telegram.js';
+import { captureSlotMove } from './slot-undo.js';
+import { captureActorMutation } from './private-notices.js';
 
 export const DEFAULT_CAPACITY = 3;
 export const MAX_CAPACITY = 12;
@@ -136,26 +138,14 @@ export function householdSlugs(env) {
   return slugs;
 }
 
-// The same set read by numeric id, for whoever in config carries one.
-function householdUserIds(env) {
-  const ids = new Set();
-  for (const player of [ownerIdentity(env), ...defaultPlayers(env), ...unbilledPlayers(env)]) {
-    if (player && player.userId) ids.add(Number(player.userId));
-  }
-  return ids;
-}
-
-// Whether a roster row is one of the free players. The slug is the usual
-// answer, but a slug is a username and a username can change: rememberPlayer
-// re-keys that person's rows onto the new handle, and matching on the slug
-// alone would start billing the organiser for their own courts. The numeric id
-// is the second answer, and the one that cannot be taken over.
+// Match by account when both IDs are known. A reassigned handle
+// cannot give another account the same billing exemption.
 export function isHouseholdPlayer(env, player) {
   if (!player) return false;
-  if (householdSlugs(env).has(player.slug)) return true;
-  // Roster rows spell it user_id, config identities spell it userId.
   const userId = Number(player.user_id || player.userId);
-  return Number.isFinite(userId) && userId > 0 && householdUserIds(env).has(userId);
+  return [ownerIdentity(env), ...defaultPlayers(env), ...unbilledPlayers(env)]
+    .some(entry => entry && (entry.userId && userId
+      ? Number(entry.userId) === userId : entry.slug === player.slug));
 }
 
 export function defaultCapacity(env) {
@@ -188,7 +178,7 @@ export async function chatRole(env, chatId, from, { maxAgeMs = ADMIN_CACHE_TTL_M
   const key = `${chatId}:${from.id}`;
   const now = Date.now();
   const cached = adminCache.get(key);
-  if (cached && cached.expiresAt > now && now - cached.askedAt <= maxAgeMs) return cached.role;
+  if (maxAgeMs > 0 && cached && cached.expiresAt > now && now - cached.askedAt <= maxAgeMs) return cached.role;
   if (cached) adminCache.delete(key);
   // telegram() never rejects; a network failure comes back as ok: false.
   const member = await telegram(env, 'getChatMember', { chat_id: chatId, user_id: from.id },
@@ -283,7 +273,7 @@ function addPlayerStatement(env, chatId, bookingId, player, addedByUserId) {
 // and the one person who must never lose their seat is the one who made the
 // booking. chatId is the real chat the booking was made in, which is where those
 // players are reachable for reminders.
-export async function seedRoster(env, chatId, bookingId, from, capacity, bookedFor = null, companions = {}) {
+export function initialSeats(env, from, capacity, bookedFor = null, companions = {}) {
   const seats = [];
   const seat = (player) => {
     if (player && !seats.some((seated) =>
@@ -311,13 +301,19 @@ export async function seedRoster(env, chatId, bookingId, from, capacity, bookedF
   seat(ownerIdentity(env));
   for (const player of defaultPlayers(env)) seat(player);
   let remaining = capacity;
-  const inserts = [];
+  const selected = [];
   for (const player of seats) {
     const heads = player.heads || 1;
     if (heads > remaining) continue;
-    inserts.push(addPlayerStatement(env, chatId, bookingId, player, from && from.id));
+    selected.push(player);
     remaining -= heads;
   }
+  return selected;
+}
+
+export async function seedRoster(env, chatId, bookingId, from, capacity, bookedFor = null, companions = {}) {
+  const inserts = initialSeats(env, from, capacity, bookedFor, companions)
+    .map(player => addPlayerStatement(env, chatId, bookingId, player, from && from.id));
   // One round trip for the whole roster. A batch runs its statements in
   // order, so the booker still gets the first row and so the first seat.
   if (inserts.length && typeof env.DB.batch === 'function') {
@@ -489,17 +485,20 @@ async function ownSlotBatch(env, chatId, bookingId, from, action) {
     : env.DB.prepare(`DELETE FROM booking_players WHERE booking_id = ?
         AND ((user_id IS NULL AND slug = ?) OR user_id = ?) AND ${guard}`)
       .bind(bookingId, who.slug, who.userId || 0, bookingId, dataChat, now, now);
-  const statements = [env.DB.prepare(live).bind(bookingId, dataChat, now), mutation];
-  if (action === 'join') statements.push(env.DB.prepare(
+  const existing = action === 'join' ? env.DB.prepare(
     `SELECT id, slug, user_id FROM booking_players WHERE booking_id = ? AND (slug = ? OR user_id = ?)`
-  ).bind(bookingId, who.slug, who.userId));
-  const [read, changed, existing] = await env.DB.batch(statements);
+  ).bind(bookingId, who.slug, who.userId) : null;
+  const { recovered, read, changed, existing: found, undo, heads, actorRevision } = await captureSlotMove(env, {
+    chatId, bookingId, who, now, read: env.DB.prepare(live).bind(bookingId, dataChat, now),
+    mutation: { action, statement: mutation }, existing,
+  });
+  if (recovered) return recovered;
   const booking = read.results[0];
   if (!booking) return { status: 'gone' };
   if (booking.starts_at <= now) return { status: 'started', booking };
-  if (changed.meta.changes) return { status: action === 'join' ? 'joined' : 'left', booking };
+  if (changed.meta.changes) return { status: action === 'join' ? 'joined' : 'left', booking, undo, heads, actorRevision };
   if (action === 'leave') return { status: 'absent', booking };
-  const rows = existing.results;
+  const rows = found.results;
   return { status: rows.some((row) => matchesPlayer(row, from)) ? 'already'
     : rows.length ? 'identity-conflict' : 'full', booking };
 }
@@ -576,7 +575,7 @@ export async function adminAddPlayer(env, chatId, bookingId, player, addedByUser
   const booking = await openBooking(env, chatId, bookingId);
   if (!booking) return { status: 'gone' };
   const capacity = booking.capacity || DEFAULT_CAPACITY;
-  const added = await env.DB.prepare(
+  const statement = env.DB.prepare(
     `INSERT OR IGNORE INTO booking_players
       (booking_id, chat_id, user_id, slug, name, added_by_user_id, heads, created_at)
      SELECT ?, ?, ?, ?, ?, ?, ?, ?
@@ -593,8 +592,9 @@ export async function adminAddPlayer(env, chatId, bookingId, player, addedByUser
     bookingId, chatId, player.user_id || null, player.slug, player.name,
     addedByUserId || null, heads, Date.now(),
     bookingId, player.user_id || null, bookingId, capacity - heads
-  ).run();
-  if (added.meta.changes) return { status: 'added', booking };
+  );
+  const { changed: added, actorRevision } = await captureActorMutation(env, statement, bookingId, player.user_id, player.slug);
+  if (added.meta.changes) return { status: 'added', booking, actorRevision };
   const existing = await env.DB.prepare(
     'SELECT id FROM booking_players WHERE booking_id = ? AND (slug = ? OR user_id = ?)'
   ).bind(bookingId, player.slug, player.user_id || null).first();
@@ -620,20 +620,20 @@ export async function togglePlusOne(env, chatId, bookingId, playerRowId, want) {
   const on = (player.heads || 1) > 1;
   if (want !== undefined && Boolean(want) === on) return { status: 'same', booking, player };
   if (on) {
-    const dropped = await env.DB.prepare(
+    const { changed: dropped, actorRevision } = await captureActorMutation(env, env.DB.prepare(
       'UPDATE booking_players SET heads = 1 WHERE id = ? AND heads > 1'
-    ).bind(playerRowId).run();
+    ).bind(playerRowId), bookingId, player.user_id, player.slug);
     return dropped.meta.changes
-      ? { status: 'minus', booking, player }
+      ? { status: 'minus', booking, player, actorRevision }
       : { status: 'same', booking, player };
   }
   const capacity = booking.capacity || DEFAULT_CAPACITY;
-  const bumped = await env.DB.prepare(
+  const { changed: bumped, actorRevision } = await captureActorMutation(env, env.DB.prepare(
     `UPDATE booking_players SET heads = 2
      WHERE id = ? AND heads = 1
        AND (SELECT COALESCE(SUM(heads), 0) FROM booking_players WHERE booking_id = ?) < ?`
-  ).bind(playerRowId, bookingId, capacity).run();
-  if (bumped.meta.changes) return { status: 'plus', booking, player };
+  ).bind(playerRowId, bookingId, capacity), bookingId, player.user_id, player.slug);
+  if (bumped.meta.changes) return { status: 'plus', booking, player, actorRevision };
   // Missed: either the court is full, or a tap a moment ago already turned it
   // on, which for a tap that wanted it on is no change rather than "full".
   const now = await env.DB.prepare('SELECT heads FROM booking_players WHERE id = ?')
@@ -667,7 +667,7 @@ export async function toggleOwnerGuest(env, chatId, bookingId, addedByUserId, wa
   const player = { slug: owner.slug, user_id: owner.userId || null, name: owner.name };
   if (want === false) return { status: 'same', booking, player };
   const added = await adminAddPlayer(env, chatId, bookingId, player, addedByUserId, 2);
-  if (added.status === 'added') return { status: 'plus', booking, player };
+  if (added.status === 'added') return { status: 'plus', booking, player, actorRevision: added.actorRevision };
   // Seated by a tap a moment ago: for one that wanted the guest on, no change.
   if (added.status === 'already' && want === true) return { status: 'same', booking, player };
   return added;

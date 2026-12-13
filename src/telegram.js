@@ -29,20 +29,27 @@ const MAX_RATE_LIMIT_WAIT_S = 3;
 
 export async function telegram(env, method, body, { timeoutMs = TELEGRAM_TIMEOUT_MS } = {}) {
   if (!env.BOT_TOKEN) return { ok: false, description: 'BOT_TOKEN is missing' };
+  const multipart = body instanceof FormData;
   const deadline = Date.now() + timeoutMs;
   for (let attempt = 0; ; attempt += 1) {
     let data;
     try {
       const response = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN.trim()}/${method}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        headers: multipart ? {} : { 'Content-Type': 'application/json' },
+        body: multipart ? body : JSON.stringify(body),
         signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
       });
       data = await response.json();
+      if (typeof data?.ok !== 'boolean' || (data.ok && data.result == null)) {
+        return { ok: false, transportError: true, description: 'Invalid Telegram response' };
+      }
     } catch (error) {
       console.log(`Telegram ${method} failed: ${error}`);
-      return { ok: false, description: String(error), timedOut: isTimeout(error) };
+      // A network or decoding failure can follow a request Telegram already
+      // accepted. Keep it distinct from a definite Bot API rejection and from
+      // local preflight failures such as a missing token.
+      return { ok: false, description: String(error), timedOut: isTimeout(error), transportError: true };
     }
     const wait = Number(data && data.parameters && data.parameters.retry_after);
     if (data && data.error_code === 429 && attempt === 0
@@ -111,6 +118,12 @@ export function editMessage(env, chatId, messageId, html, replyMarkup = null) {
 export function editReplyMarkup(env, chatId, messageId, replyMarkup) {
   return telegram(env, 'editMessageReplyMarkup', {
     chat_id: chatId, message_id: messageId, reply_markup: replyMarkup,
+  });
+}
+
+export function replacePrivateButtons(env, chatId, userId, messageId, markup) {
+  return telegram(env, 'editEphemeralMessageReplyMarkup', {
+    chat_id: chatId, receiver_user_id: userId, ephemeral_message_id: messageId, reply_markup: markup,
   });
 }
 
@@ -223,10 +236,7 @@ export function answerCallback(env, callbackId, text = '', showAlert = false) {
 
 // The bot's own @username, for telling "/tab@squashbot" apart from a command
 // aimed at some other bot in the same group. getMe never changes for a token,
-// so one answer is kept per isolate. A failed lookup answers null, and the
-// caller then answers the command anyway — the behaviour before this existed,
-// and the safer side of the two: a bot that ignores its own commands reads as
-// dead, one that answers a stranger's is merely noisy.
+// so one answer is kept per isolate. A failed lookup leaves the command alone.
 const botUsernames = new Map();
 
 export async function botUsername(env) {

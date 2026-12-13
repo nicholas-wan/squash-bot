@@ -14,6 +14,9 @@ Found by review, none of them load-bearing enough to hold a release:
   because a bare hour range does not count as a clock time.
 - A receipt or a removal notice that Telegram will not deliver privately is
   deleted rather than posted, so it can end up sent to nobody.
+  Explicitly rejected roster-change notices are retained for retry while the
+  action is current; an accepted or ambiguous private send is not repeated,
+  because the bot cannot establish whether that particular phone displayed it.
 - A board or tab in a chat the bot cannot post to is logged and queued for a
   maintenance retry. A permanently removed chat keeps that retry pending until
   it is removed from `ALLOWED_CHATS` or the bot is re-added.

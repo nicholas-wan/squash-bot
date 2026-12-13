@@ -5,6 +5,7 @@ import {
   adminAddPlayer, isHouseholdPlayer, joinBooking, knownPlayers, leaveBooking, MAX_CAPACITY,
   ownerName, raiseCapacity, removeBookingPlayer, toggleBooking, toggleOwnerGuest, togglePlusOne,
 } from './players.js';
+import { undoOwnSlot } from './slot-undo.js';
 
 // The roster changes an admin makes from the Manage panels. Each one used to
 // live inside its callback handler, which left the Mini App two choices: call
@@ -82,7 +83,8 @@ export async function seatPlayer(env, chatId, bookingId, slug, heads, actorId, {
   await afterwards(async () => {
     await Promise.all([
       refreshReminders(env, result.booking.id),
-      notifyRosterOfChange(env, chatId, result.booking, subject(candidate), 'added', heads)
+      notifyRosterOfChange(env, chatId, result.booking, subject(candidate), 'added', heads,
+        { actorRevision: result.actorRevision })
         .catch(noticeFailed),
     ]);
     await updateBoard(env, chatId);
@@ -115,7 +117,8 @@ export async function flipPlusOne(env, chatId, bookingId, playerRowId, { want, d
   await afterwards(async () => {
     await Promise.all([
       refreshReminders(env, result.booking.id),
-      notifyRosterOfChange(env, chatId, result.booking, subject(result.player), result.status)
+      notifyRosterOfChange(env, chatId, result.booking, subject(result.player), result.status, 1,
+        { actorRevision: result.actorRevision })
         .catch(noticeFailed),
     ]);
     await updateBoard(env, chatId);
@@ -148,7 +151,8 @@ export async function flipOwnerGuest(env, chatId, bookingId, actorId, { want, de
   await afterwards(async () => {
     await Promise.all([
       refreshReminders(env, result.booking.id),
-      notifyRosterOfChange(env, chatId, result.booking, subject(result.player, host), result.status)
+      notifyRosterOfChange(env, chatId, result.booking, subject(result.player, host), result.status, 1,
+        { actorRevision: result.actorRevision })
         .catch(noticeFailed),
     ]);
     await updateBoard(env, chatId);
@@ -216,18 +220,29 @@ const SLOT_REFUSALS = {
   full: 'That court is full. A group admin can open another slot.',
   started: 'That court has already started, so the roster is locked.',
   gone: 'That booking has already gone.',
+  'undo-expired': 'That Undo is no longer available. Open Courts to check your slot.',
 };
 
 export async function moveOwnSlot(env, chatId, bookingId, from, action) {
   const move = { tap: toggleBooking, join: joinBooking, leave: leaveBooking }[action];
   const result = await move(env, chatId, bookingId, from);
+  return slotMoveResult(result);
+}
+
+export async function undoSlotMove(env, chatId, token, from, bookingId) {
+  const result = await undoOwnSlot(env, chatId, token, from, bookingId);
+  return slotMoveResult(result);
+}
+
+function slotMoveResult(result) {
   const moved = result.status === 'joined' || result.status === 'left';
   return {
     ...result,
     changed: moved,
     alert: !moved,
     message: moved
-      ? (result.status === 'left' ? 'You are out. Your slot is free again.' : 'You are in.')
+      ? (result.status === 'left' ? 'You are out. Your slot is free again.'
+        : result.heads > 1 ? 'You and your +1 are in.' : 'You are in.')
       : SLOT_REFUSALS[result.status],
   };
 }
@@ -240,7 +255,8 @@ export async function settleSlotMove(env, chatId, result, from, options = {}) {
   const { defer, ...notice } = options;
   await afterwards(async () => {
     const [, , board] = await Promise.allSettled([
-      notifyRosterOfChange(env, chatId, result.booking, from, result.status, 1, notice)
+      notifyRosterOfChange(env, chatId, result.booking, from, result.status, result.heads || 1,
+        { ...notice, undo: result.undo || null, actorRevision: result.actorRevision })
         .catch(noticeFailed),
       refreshReminders(env, result.booking.id),
       updateBoard(env, chatId),

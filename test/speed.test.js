@@ -294,7 +294,7 @@ describe('a send cut off by the timeout', () => {
 });
 
 describe('the review of the speed pass', () => {
-  it('keeps reminders that went out spent when their cleanup rows fail', async () => {
+  it('rearms an untracked reminder only after deleting its delivered copy', async () => {
     const now = Date.now();
     sql.prepare('UPDATE bookings SET reminder_at = ? WHERE id = 7').run(now - 1000);
     sql.exec('UPDATE maintenance_schedule SET next_due = 0');
@@ -308,6 +308,7 @@ describe('the review of the speed pass', () => {
     await worker.scheduled({}, env, ctx());
     await settle();
     expect(sql.prepare('SELECT SUM(reminder_sent) AS n FROM booking_players WHERE booking_id = 7').get().n)
-      .toBe(2);
+      .toBe(0);
+    expect(calls.some((call) => call.what === 'deleteMessage')).toBe(true);
   });
 });

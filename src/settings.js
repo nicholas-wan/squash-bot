@@ -30,8 +30,8 @@ function editTargetIsGone(description) {
 // What a pinned message says when there is nothing to show but Telegram will
 // not let the bot delete it.
 const EMPTY_HTML = {
-  board_message_id: '📌 <b>Court schedule</b>\n\nNo courts booked.',
-  tab_message_id: '💰 <b>Squash tab</b>\n\nEveryone is settled.',
+  board_message_id: '📌 <b>Courts</b>\n\nNo courts booked.',
+  tab_message_id: '💰 <b>Tab</b>\n\nEveryone is settled.',
 };
 
 // Takes an empty board or settled tab down. True when the message is gone and

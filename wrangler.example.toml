@@ -44,6 +44,9 @@ DEFAULT_CAPACITY = "3"
 [assets]
 directory = "./public"
 
+[ai]
+binding = "AI"
+
 # Run beside the database and Telegram's API, wherever the request came from.
 # Webhooks already arrive from Amsterdam, but a Mini App request comes from the
 # member's phone, which in Singapore meant a worker in Singapore paying a
@@ -61,3 +64,18 @@ database_id = "YOUR_D1_DATABASE_ID"
 
 [observability]
 enabled = true
+
+# Retains known failed reminder/notice work independently of D1 availability.
+# Create both queues before deploying (see docs/operations.md).
+[[queues.producers]]
+binding = "REMINDER_RECOVERY"
+queue = "squashbot-reminder-recovery"
+
+[[queues.consumers]]
+queue = "squashbot-reminder-recovery"
+max_batch_size = 5
+max_batch_timeout = 1
+max_concurrency = 1
+max_retries = 100
+retry_delay = 60
+dead_letter_queue = "squashbot-reminder-recovery-dlq"

@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  addBooking, bookingPanelView, BookingConflictError, boardHtml, cancelBooking,
+  addBooking, bookingPanelView, BookingConflictError, boardHtml, cancelBooking, courtList,
   deletePanelView, deliverSightedTabNotice, managerView, notifyRosterOfChange, runMaintenance,
   tabNoticeThresholdCents, updateBoard, updateBooking,
 } from '../src/bookings.js';
 import { clearAdminCache } from '../src/players.js';
 import { tabNoticeFallbackDay } from '../src/settings.js';
+import { courtFixture } from './court-fixture.js';
 
 const startsAt = Date.UTC(2026, 7, 19, 13, 0);
 const endsAt = Date.UTC(2026, 7, 19, 14, 0);
@@ -432,8 +433,8 @@ describe('public booking announcements', () => {
     const html = await boardHtml(
       { DB: bookingDb([earlier, storedBooking], roster) }, -123, Date.UTC(2026, 7, 12, 12, 0)
     );
-    expect(html.startsWith('📌 <b>Court schedule</b>')).toBe(true);
-    expect(html).toContain('Wed 19 Aug · 9pm · <b>C4</b> · 1 slot');
+    expect(html.startsWith('📌 <b>Courts</b>')).toBe(true);
+    expect(html).toContain('Wed 19 Aug · 9pm · C4 · <b>1 slot</b>');
     // Who is playing is the announcement's to say; the schedule names nobody.
     expect(html).not.toContain('👥');
     expect(html).not.toContain('@Dodgerblueee');
@@ -455,7 +456,7 @@ describe('public booking announcements', () => {
     const html = await boardHtml(
       { DB: bookingDb([soon, storedBooking], roster) }, -123, Date.UTC(2026, 7, 12, 12, 0)
     );
-    expect(html).toContain('Tue 18 Aug · 9pm · <b>C4</b> · 1 slot\nWed 19 Aug · 9pm · <b>C4</b> · 2 slots');
+    expect(html).toContain('Tue 18 Aug · 9pm · C4 · <b>1 slot</b>\nWed 19 Aug · 9pm · C4 · <b>2 slots</b>');
     for (const name of ['Nick', '@Bo', '@alice']) expect(html).not.toContain(name);
   });
 
@@ -463,8 +464,8 @@ describe('public booking announcements', () => {
     const now = Date.UTC(2026, 7, 12, 12, 30);
     const playing = { ...storedBooking, id: 2, starts_at: now - 1800000, ends_at: now + 1800000 };
     const html = await boardHtml({ DB: bookingDb([playing, storedBooking], []) }, -123, now);
-    expect(html).toContain('Today · 8pm · <b>C4</b> · playing now');
-    expect(html).toContain('Wed 19 Aug · 9pm · <b>C4</b> · 3 slots');
+    expect(html).toContain('Today · 8pm · C4 · playing now');
+    expect(html).toContain('Wed 19 Aug · 9pm · C4 · <b>3 slots</b>');
   });
 
   it('says Tomorrow for a court tomorrow', async () => {
@@ -472,16 +473,20 @@ describe('public booking announcements', () => {
     const html = await boardHtml({
       DB: bookingDb([{ ...storedBooking, starts_at: tomorrow, ends_at: tomorrow + 3600000 }], []),
     }, -123, Date.UTC(2026, 7, 12, 12, 0));
-    expect(html).toContain('Tomorrow · 9pm · <b>C4</b> · 3 slots');
+    expect(html).toContain('Tomorrow · 9pm · C4 · <b>3 slots</b>');
   });
 
-  it('names the booker on the board unless the organiser booked it', async () => {
+  it('keeps the booker off the board and names them in the Mini App list unless the organiser booked it', async () => {
     const env = { OWNER: '@nick', OWNER_USER_ID: '7' };
+    const now = Date.UTC(2026, 7, 12, 12, 0);
     const byMember = { ...storedBooking, created_by_user_id: 9, created_by_name: '@jared' };
-    const html = await boardHtml(
-      { ...env, DB: bookingDb([byMember], []) }, -123, Date.UTC(2026, 7, 12, 12, 0)
-    );
-    expect(html).toContain('9pm · <b>C4</b> · 3 slots\n↳ <i>booked by @jared</i>');
+    const html = await boardHtml({ ...env, DB: bookingDb([byMember], []) }, -123, now);
+    expect(html).toContain('9pm · C4 · <b>3 slots</b>');
+    // One line a court: who booked it is the Mini App's to say.
+    expect(html).not.toContain('@jared');
+    expect(html).not.toContain('booked by');
+    const listed = await courtList({ ...env, DB: bookingDb([byMember], []) }, -123, {}, now);
+    expect(listed.courts[0].bookedBy).toBe('@jared');
 
     // The organiser books most courts; naming them on each row is noise.
     for (const byOwner of [
@@ -491,10 +496,8 @@ describe('public booking announcements', () => {
       // A booker recorded by name alone, before ids were kept.
       { ...storedBooking, created_by_user_id: null, created_by_name: '@Nick' },
     ]) {
-      const quiet = await boardHtml(
-        { ...env, DB: bookingDb([byOwner], []) }, -123, Date.UTC(2026, 7, 12, 12, 0)
-      );
-      expect(quiet).not.toContain('booked by');
+      const quiet = await courtList({ ...env, DB: bookingDb([byOwner], []) }, -123, {}, now);
+      expect(quiet.courts[0].bookedBy).toBeNull();
     }
   });
 
@@ -512,7 +515,7 @@ describe('public booking announcements', () => {
         BOT_TOKEN: 'test', DB: bookingDb([storedBooking], roster),
         ALLOWED_CHATS: '-123,-999', DATA_CHAT_ID: '-999',
       },
-      -123, storedBooking, { id: 11, username: 'alice' }, 'joined'
+      -123, storedBooking, { id: 11, username: 'alice' }, 'joined', 1, { undo: 'saved-join-token' }
     );
     const sent = requests.filter((request) => request.url.endsWith('/sendMessage'));
     // The joiner's confirmation first, then Nick once; @bo has no id to send to.
@@ -521,11 +524,14 @@ describe('public booking announcements', () => {
     // is only visible there, and these rows were created in the other group.
     expect(sent.every((request) => request.body.chat_id === -123)).toBe(true);
     expect(sent[0].body.text).toContain('You are on');
+    expect(sent[0].body.reply_markup.inline_keyboard[0][0])
+      .toEqual({ text: '↩️ Undo', callback_data: 'sb:undo:saved-join-token' });
     expect(sent[1].body.text).toContain('@alice');
     expect(sent[1].body.text).toContain('Court 4');
     // Every private note can be dismissed, not just the tapper's own.
     for (const request of sent) {
-      expect(request.body.reply_markup.inline_keyboard[0][0].text).toBe('👍 OK');
+      expect(request.body.reply_markup.inline_keyboard.flat().some((button) => button.text === '👍 OK'))
+        .toBe(true);
     }
   });
 
@@ -560,21 +566,27 @@ describe('public booking announcements', () => {
       { id: 1, booking_id: 3, user_id: 7, slug: 'u7', name: 'Nick' },
       { id: 2, booking_id: 3, user_id: 11, slug: '@alice', name: '@alice' },
     ];
-    const db = bookingDb([storedBooking], roster);
+    const { DB: db, sql, booking } = courtFixture({ chatId: -123, players: roster });
     const batches = [];
+    const batch = db.batch;
     db.batch = async (statements) => {
       batches.push(statements);
-      return statements.map(() => ({ success: true }));
+      return batch(statements);
     };
-    const { allTold } = await notifyRosterOfChange(
-      { BOT_TOKEN: 'test', DB: db },
-      -123, storedBooking, { id: 11, username: 'alice' }, 'joined'
-    );
-    // Every private copy landed, and the two sent_messages rows went in one
-    // batch rather than one INSERT per send.
-    expect(allTold).toBe(true);
-    expect(batches).toHaveLength(1);
-    expect(batches[0]).toHaveLength(2);
+    try {
+      const { allTold } = await notifyRosterOfChange(
+        { BOT_TOKEN: 'test', ALLOWED_CHATS: '-123', DB: db },
+        -123, booking, { id: 11, username: 'alice' }, 'joined'
+      );
+      // Real outbox claims are terminal only after the two private copies
+      // land; their optional cleanup rows still share one transaction.
+      expect(allTold).toBe(true);
+      expect(batches).toHaveLength(1);
+      expect(batches[0]).toHaveLength(2);
+      expect(sql.prepare('SELECT count(*) AS count FROM sent_messages WHERE is_ephemeral = 1').get().count).toBe(2);
+      expect(sql.prepare("SELECT user_id FROM private_notice_retries WHERE state = 'done' AND outcome = 'private' ORDER BY user_id").all())
+        .toEqual([{ user_id: 7 }, { user_id: 11 }]);
+    } finally { sql.close(); }
   });
 
   it('tells the rest of the court when somebody leaves, and the leaver too', async () => {
@@ -590,14 +602,15 @@ describe('public booking announcements', () => {
         BOT_TOKEN: 'test', DB: bookingDb([storedBooking], roster),
         ALLOWED_CHATS: '-123,-999', DATA_CHAT_ID: '-999',
       },
-      -123, storedBooking, { id: 11, username: 'alice' }, 'left'
+      -123, storedBooking, { id: 11, username: 'alice' }, 'left', 1, { undo: 'saved-leave-token' }
     );
     const sent = requests.filter((request) => request.url.endsWith('/sendMessage'));
     // The leaver first, then the one player left who has an id to send to.
     expect(sent.map((request) => request.body.ephemeral_message_parameters?.receiver_user_id)).toEqual([11, 7]);
     expect(sent.every((request) => request.body.chat_id === -123)).toBe(true);
     expect(sent[0].body.text).toContain('You are off');
-    expect(sent[0].body.reply_markup.inline_keyboard[0][0].text).toBe('👍 OK');
+    expect(sent[0].body.reply_markup.inline_keyboard[0][0])
+      .toEqual({ text: '↩️ Undo', callback_data: 'sb:undo:saved-leave-token' });
     expect(sent[1].body.text).toContain('@alice');
     expect(sent[1].body.text).toContain('left');
     // The freed slot is what the others are being told about, so it is counted
@@ -672,13 +685,13 @@ describe('public booking announcements', () => {
     const env = { BOT_TOKEN: 'test', DB: bookingDb([storedBooking], roster) };
     // One row, two of the three slots: a friend is a head, not a name.
     const html = await boardHtml(env, -123, Date.UTC(2026, 7, 12, 12, 0));
-    expect(html).toContain('Wed 19 Aug · 9pm · <b>C4</b> · 1 slot');
+    expect(html).toContain('Wed 19 Aug · 9pm · C4 · <b>1 slot</b>');
     const panel = await bookingPanelView(env, -123, 3);
     expect(panel.html).toContain('<a href="tg://user?id=7">Nick +1</a>');
     expect(panel.html).toContain('1 slot');
   });
 
-  it('strikes out a court filled by a +1 rather than by a third name', async () => {
+  it('shows a court filled by a +1 as full, plain rather than struck through', async () => {
     const roster = [
       { id: 1, booking_id: 3, user_id: 7, slug: 'u7', name: 'Nick', heads: 2 },
       { id: 2, booking_id: 3, user_id: null, slug: '@bo', name: '@bo', heads: 1 },
@@ -686,7 +699,8 @@ describe('public booking announcements', () => {
     const html = await boardHtml(
       { DB: bookingDb([storedBooking], roster) }, -123, Date.UTC(2026, 7, 12, 12, 0)
     );
-    expect(html).toContain('<s>Wed 19 Aug · 9pm · <b>C4</b> · full</s>');
+    expect(html).toContain('Wed 19 Aug · 9pm · C4 · full');
+    expect(html).not.toContain('<s>');
   });
 
   it('labels the +1 picker with which way each member flips', async () => {
@@ -725,7 +739,8 @@ describe('public booking announcements', () => {
     );
     // A court missing from the board would read as a court nobody booked —
     // it stays listed, struck through, so open slots pop at a glance.
-    expect(html).toContain('<s>Wed 19 Aug · 9pm · <b>C4</b> · full</s>');
+    expect(html).toContain('Wed 19 Aug · 9pm · C4 · full');
+    expect(html).not.toContain('<s>');
   });
 
   it('names nobody on the board for a later court with room', async () => {
@@ -738,7 +753,7 @@ describe('public booking announcements', () => {
     const html = await boardHtml(
       { DB: bookingDb([earlier, storedBooking], two) }, -123, Date.UTC(2026, 7, 12, 12, 0)
     );
-    expect(html).toContain('Wed 19 Aug · 9pm · <b>C4</b> · 1 slot');
+    expect(html).toContain('Wed 19 Aug · 9pm · C4 · <b>1 slot</b>');
     expect(html).not.toContain('👥');
   });
 
@@ -796,9 +811,8 @@ describe('public booking announcements', () => {
       player_user_id: player.user_id,
       player_chat_id: player.chat_id,
     }));
-    // Reminders are claimed per player, and a claim only succeeds once. That is
-    // what stops the public fallback from being sent per player.
-    const claimed = new Set();
+    // Both reminder paths compete for the same booking.
+    let claimed = false;
     const ran = [];
     return {
       ran,
@@ -819,15 +833,11 @@ describe('public booking announcements', () => {
               },
               async run() {
                 ran.push({ sql, args });
-                if (sql.includes('UPDATE booking_players SET pre_reminder_sent = 1')) {
-                  if (sql.includes('WHERE booking_id = ?')) {
-                    for (const player of roster) claimed.add(player.id);
-                    return { meta: { changes: roster.length } };
-                  }
-                  if (claimed.has(args[0])) return { meta: { changes: 0 } };
-                  claimed.add(args[0]);
-                  return { meta: { changes: 1 } };
+                if (sql.includes('UPDATE bookings SET pre_reminder_sent = 1')) {
+                  if (claimed) return { meta: { changes: 0 } };
+                  claimed = true;
                 }
+                if (sql.includes('UPDATE bookings SET pre_reminder_sent = 0')) claimed = false;
                 return { meta: { changes: 1 } };
               },
             };
@@ -1055,10 +1065,10 @@ describe('public booking announcements', () => {
     );
     const reset = db.ran.find((query) => query.sql.includes('SET pre_reminder_sent = 0'));
     expect(reset).toBeTruthy();
-    // By player row, never the whole booking: only the claims this pass took
-    // are handed back.
-    expect(reset.sql).toMatch(/WHERE id (= \?|IN \()/);
-    expect(reset.sql).not.toContain('booking_id');
+    // A retry can release this court's flags only while the schedule
+    // generation still matches the claimed reminder.
+    expect(reset.sql).toContain('WHERE id = ?');
+    expect(reset.sql).toContain('reminder_generation = ?');
   });
 
   // One row waiting to be cleaned up, and every write recorded, so a test can
@@ -1256,7 +1266,7 @@ describe('public booking announcements', () => {
     const edits = requests.filter((request) => request.url.endsWith('/editMessageText'));
     expect(edits).toHaveLength(1);
     expect(edits[0].body.message_id).toBe(55);
-    expect(edits[0].body.text).toContain('Court schedule');
+    expect(edits[0].body.text).toContain('📌 <b>Courts</b>');
     // The hour is claimed before the redraw so a throw cannot retry every
     // minute; success trades it for the day's stamp, which ends the retrying.
     // cronNow is 20:00 Singapore time.

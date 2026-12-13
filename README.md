@@ -32,6 +32,8 @@ played its cost is split and added to a running tab.
   date in place rather than reposted.
 - **Join and leave with a tap.** A private list per person, plus a silent
   "next available court" message pointing at the earliest court with room.
+  Both actions give a private confirmation with Undo; the Mini App also keeps
+  the confirmation and Undo visible above the court list.
 - **Cost splitting and a tab.** Courts are charged once played, at peak and
   off-peak rates, split across the roster and recorded in an append-only
   ledger. A second pinned message shows who owes what.
@@ -95,6 +97,8 @@ flowchart TB
    Copy-Item wrangler.example.toml wrangler.toml
    npx wrangler login
    npx wrangler d1 create squashbot-eu --location weur
+   npx wrangler queues create squashbot-reminder-recovery
+   npx wrangler queues create squashbot-reminder-recovery-dlq
    ```
 
    Put the new database's id in `wrangler.toml` under `[[d1_databases]]`, set
@@ -131,7 +135,7 @@ All except the health check are `POST` and need
 | Path | What it does |
 |---|---|
 | `/setup` | Registers the webhook, command menus and bot name |
-| `/refresh` | Rebuilds the board and tab in every allowed chat |
+| `/refresh` | Rebuilds the board and tab and updates tracked reminders in every allowed chat |
 | `/profile-photo` | Sets the bot's profile photo from `assets/squashbot-logo.jpg` |
 | `/` | Health check: 200 while the every-minute maintenance pass is succeeding, 500 once the last good pass is five minutes old |
 
@@ -153,7 +157,7 @@ commented example of each.
 | `PUBLIC_HOLIDAYS` | Optional. `YYYY-MM-DD` list that replaces the built-in holiday list |
 | `TAB_NOTICE_MIN` | Optional. Balance in dollars from which the monthly notice is sent (default 20) |
 | `TAB_NOTICE_FALLBACK_DAY` | Optional. Day of the month an uncollected notice is sent anyway (default 7; 0 turns it off) |
-| `MINI_APP_URL` | Optional. The Mini App's BotFather link; adds a ⚙️ Manage button to the board |
+| `MINI_APP_URL` | Optional. The Mini App's BotFather link; adds a 🎾 Courts button to the board |
 
 Secrets, set with `npx wrangler secret put`:
 
@@ -182,9 +186,62 @@ tmr c4 2100
 No end time means one hour. The bot replies privately with a form to confirm,
 then updates the pinned board.
 
+To import an existing ActiveSG squash booking, attach its screenshot (photo,
+JPEG or PNG) in the group and use `/book` as the caption. The bot reads the
+court, date and time. When all checks agree it updates the board and sends a
+private receipt with **View screenshot** and **Cancel booking**. A screenshot
+with only a start time uses a one-hour slot. If the details are unreadable or
+the slot overlaps an existing booking, the bot replies privately.
+
+**Automatic import for the owner.** In allowed groups the bot requests
+immediate deletion of every photo or image file from the account set in
+`OWNER_USER_ID`, including ordinary photos without a caption. It checks
+the image for one confirmed ActiveSG booking, adds valid bookings and sends
+a private receipt. Unreadable or unsupported images get a private warning.
+Commands explicitly addressed to another bot are left alone. Other members
+still need `/book`.
+
+Tag players in the screenshot caption to seat them in the same booking.
+Use `/book @alice @bob` or `/book @alice +1`. The guest shares your seat
+on the roster and counts as a second player. The owner can omit `/book`.
+Telegram name mentions work too. If the requested players cannot fit,
+the bot sends a private warning and saves no booking.
+
+A 📎 beside a court on the pinned schedule indicates a saved screenshot.
+Use the single **📎 Screenshot** or **📎 Screenshots** button alongside the
+court controls to open the Mini App's private screenshot viewer. The
+`/screenshots` list, private receipts and management buttons open the selected
+court in that same viewer. Without a Mini App, photos use private in-group messages. Bookers can view their own photos and admins can view
+the group's photos. Tap **OK** to dismiss your copy. In the viewer, tap the
+image to zoom in on that spot and **Done** to close it. The viewer clears
+the image when hidden and rechecks access every minute while it stays open.
+
+Screenshot import uses the `AI` binding from `wrangler.example.toml`.
+The Worker sends the image to Workers AI for recognition. Include the confirmed
+status, booking details, name and payment receipt. For supported layouts the bot
+saves a JPEG crop in D1 with court details and, where detected, the name and
+payment section. It skips intervening ID and phone rows. Access ends at court end.
+Maintenance deletes expired crops and requests removal of private copies.
+Cancelling or changing a court or time also clears the crop.
+
+Automatic imports require two matching full-image reads, an active status,
+a separate model reading the venue, court and slot, and a matching squash
+date and start time from the payment item. The automatic path is limited
+to Yio Chu Kang Squash Centre courts 1–5, the next 14 days and at most
+two hours. A start without an end means one hour. The receipt check does
+not check the amount paid, verify a live reservation or reserve a court.
+
+Disagreement between valid readings, missing payment details or a failed
+independent check opens a private form. Check ActiveSG before approving.
+The review expires after 30 minutes or at play, whichever comes first.
+Only the latest unfinished form per sender per chat remains active.
+Corrections drop the old proof. Unreadable, cancelled and ambiguous
+primary readings are rejected. Resend a clear image or enter `/book`.
+
 | Command | Who | What it does |
 |---|---|---|
 | `/book [details] [@player or +1]` | Everyone | Add a booking; tag a player or bring a guest |
+| `/screenshots` | Everyone | Privately find and view available booking screenshots |
 | `/courts` | Everyone | Refresh the pinned board |
 | `/tab` | Everyone | Refresh the pinned tab, or show your own breakdown once everyone has settled |
 | `/help`, `/start` | Everyone | Show examples |

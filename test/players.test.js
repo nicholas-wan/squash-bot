@@ -2,8 +2,20 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { joinPickerView } from '../src/bookings.js';
 import {
   adminAddPlayer, clearAdminCache, defaultCapacity, defaultPlayers, householdSlugs,
-  identity, isChatAdmin, matchesPlayer, ownerIdentity, rememberPlayer, seedRoster,
+  identity, isChatAdmin, isHouseholdPlayer, matchesPlayer, ownerIdentity, rememberPlayer, seedRoster,
 } from '../src/players.js';
+
+it('keeps billing exemptions with the configured account when handles change hands', () => {
+  for (const env of [
+    { OWNER: '@bob', OWNER_USER_ID: '77' },
+    { DEFAULT_PLAYERS: '77:@bob' },
+    { UNBILLED_PLAYERS: '77:@bob' },
+  ]) {
+    expect(isHouseholdPlayer(env, { user_id: 21, slug: '@bob' })).toBe(false);
+    expect(isHouseholdPlayer(env, { user_id: 77, slug: '@renamed' })).toBe(true);
+  }
+  expect(isHouseholdPlayer({ UNBILLED_PLAYERS: '@bob' }, { user_id: 21, slug: '@bob' })).toBe(true);
+});
 
 afterEach(() => {
   vi.unstubAllGlobals();
