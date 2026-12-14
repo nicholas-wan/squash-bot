@@ -123,11 +123,17 @@ async function confirmToBooker(env, chatId, bookingId, booking, capacity, from, 
   const tz = await getTimezone(env, chatId);
   const startsAt = booking.startsAt ?? booking.starts_at;
   const roster = await rosterFor(env, bookingId);
-  // If OK is never tapped it still clears itself at the end of the day, and a
-  // receipt Telegram could not keep private is removed rather than left up.
+  // If OK is never tapped it still clears itself when the court ends, as the
+  // reminder does, and a receipt Telegram could not keep private is removed
+  // rather than left up. Until 14 Dec 2026 it waited for midnight: two hours of
+  // Cancel and View screenshot buttons for a court already played and gone,
+  // and a delete sent while the booker's phone was asleep, which Telegram does
+  // not promise to deliver to it later.
   const html = receiptHtml(booking, roster, capacity, tz);
   const note = screenshotNote ? `\n${escapeHtml(screenshotNote)}` : '';
-  await sendPrivately(env, chatId, html + note, from.id, endOfLocalDay(startsAt, tz),
+  const endsAt = booking.endsAt ?? booking.ends_at;
+  await sendPrivately(env, chatId, html + note, from.id,
+    Math.min(endsAt || Infinity, endOfLocalDay(startsAt, tz)),
     { callbackQueryId, replyMarkup: receiptMarkup(env, chatId, bookingId, hasScreenshot) }
   );
 }

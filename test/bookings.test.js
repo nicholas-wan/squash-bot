@@ -91,6 +91,26 @@ describe('public booking announcements', () => {
       .toEqual({ text: '👍 OK', callback_data: 'sb:ok' });
   });
 
+  it('clears an untapped receipt when the court ends, not at midnight', async () => {
+    captureTelegram();
+    const db = bookingDb([storedBooking]);
+    const swept = [];
+    const prepare = db.prepare;
+    db.prepare = (sql) => {
+      const statement = prepare(sql);
+      return { bind(...args) {
+        if (sql.includes('INSERT INTO sent_messages')) swept.push(args);
+        return statement.bind(...args);
+      } };
+    };
+    await addBooking({ BOT_TOKEN: 'test', DB: db }, -123, {
+      court: '4', startsAt, endsAt, reminderAt: startsAt - 3600000,
+    }, { id: 7, first_name: 'Nick' });
+    // chat, receiver, message, ephemeral, delete_after, created_at
+    expect(swept).toHaveLength(1);
+    expect(swept[0].slice(0, 5)).toEqual([-123, 7, 55, 1, endsAt]);
+  });
+
   it('removes a booking without posting to the group', async () => {
     const requests = captureTelegram();
     await cancelBooking({ BOT_TOKEN: 'test', DB: bookingDb([]) }, -123, 3);
