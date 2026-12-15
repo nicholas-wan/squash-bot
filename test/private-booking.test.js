@@ -2,13 +2,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import worker, { handleUpdate } from '../src/index.js';
 import { d1, schemaDb } from './d1.js';
+import { degrade } from '../bench/receipts/generate.mjs';
 
 const group = -100123456789;
 const from = { id: 77, first_name: 'Player' };
 const chat = { id: from.id, type: 'private' };
 const message = { message_id: 7, from, chat, photo: [{ file_id: 'photo', width: 320, height: 1280 }] };
-const sample = readFileSync(new URL('./fixtures/receipts/holdout-25.jpg', import.meta.url));
-let db, env, calls, membership, seq;
+const fixture = name => readFileSync(new URL(`./fixtures/receipts/${name}.jpg`, import.meta.url));
+let db, env, calls, membership, seq, sample;
 const tap = (data, id = 101) => handleUpdate(env, { callback_query: {
   id: 'tap', from, data, message: { chat, message_id: id, from: { id: 100, is_bot: true } },
 } });
@@ -17,6 +18,7 @@ const bookings = () => db.prepare('SELECT * FROM bookings').all();
 const groupWrites = () => calls.filter(c => c.body.chat_id === group && c.method !== 'getChatMember');
 
 beforeEach(() => {
+  sample = fixture('holdout-25');
   vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-15T23:59:00+08:00'));
   db = schemaDb();
   env = { DB: d1(db), ALLOWED_CHATS: String(group), BOT_TOKEN: 'test', OWNER_USER_ID: '77',
@@ -59,7 +61,14 @@ it('handles a failed recognition service entirely in DM until Add, then posts to
   const form = calls.find(c => c.method === 'sendMessage').body;
   expect(form.chat_id).toBe(from.id);
   expect(form.ephemeral_message_parameters).toBeUndefined();
-  expect(form.text).toContain('local reader');
+  expect(form.text).toContain('Court 4 · 2pm–3pm');
+  expect(form.text).toContain('16 Dec');
+  expect(form.text).toContain('Yio Chu Kang');
+  expect(form.text).not.toMatch(/allowance|local reader|manual review/i);
+  expect(form.text.length).toBeLessThan(115);
+  expect(form.reply_markup.inline_keyboard.map(row => row.map(b => b.callback_data))).toEqual([
+    ['bw:1:y'], ['bw:1:x:d', 'bw:1:x:c', 'bw:1:x:t'], ['bw:1:n'],
+  ]);
   expect(draft()).toMatchObject({ chat_id: from.id, wizard_message_id: 101, wizard_ephemeral: 0 });
   expect(JSON.parse(draft().payload)).toMatchObject({
     directGroupId: group, court: '4', date: { d: 16 }, start: { h: 14, mi: 0 }, end: { h: 15, mi: 0 },
@@ -79,7 +88,61 @@ it('handles a failed recognition service entirely in DM until Add, then posts to
   expect(draft()).toBeUndefined();
   expect(calls.some(c => c.method === 'editMessageText' && c.body.chat_id === from.id
     && c.body.text.includes('Added to the group board'))).toBe(true);
-  expect(groupWrites().some(c => c.body.text?.includes('local reader') || c.body.ephemeral_message_parameters)).toBe(false);
+  expect(groupWrites().some(c => c.body.text === form.text || c.body.ephemeral_message_parameters)).toBe(false);
+});
+
+it('reads the faint desktop card without an AI binding and warns when editing proof', async () => {
+  sample = fixture('holdout-16');
+  delete env.AI;
+  await handleUpdate(env, { message });
+  expect(JSON.parse(draft().payload)).toMatchObject({
+    court: '3', date: { d: 20, mo: 12 }, start: { h: 8 }, end: { h: 9 },
+  });
+  await tap('bw:1:x:t');
+  const edit = calls.find(c => c.method === 'editMessageText').body;
+  expect(edit.text).toContain('What time?');
+  expect(edit.text).toContain('removes the screenshot');
+  expect(edit.reply_markup.inline_keyboard.flat().some(b => b.callback_data === 'bw:1:y')).toBe(false);
+  expect(bookings()).toEqual([]);
+  expect(groupWrites()).toEqual([]);
+});
+
+it.each([
+  ['holdout-25', { max: 850, quality: 70, noise: 8 }],
+  ['dev-24', { max: 1152, quality: 48 }],
+])('asks for an ambiguous tiny court instead of substituting 1 for 4 in %s', async (file, preset) => {
+  sample = degrade(fixture(file), preset);
+  await handleUpdate(env, { message });
+  const payload = JSON.parse(draft().payload);
+  expect(payload.court).toBeNull();
+  expect(payload.receiptReview.hasPhoto).toBe(false);
+  const form = calls.find(c => c.method === 'sendMessage').body;
+  expect(form.text).not.toContain('Court 1');
+  expect(form.reply_markup.inline_keyboard.flat().some(b => b.callback_data === 'bw:1:y')).toBe(false);
+  expect(groupWrites()).toEqual([]);
+});
+
+it.each([
+  { max: 1700, quality: 84, brightness: -18 },
+  { max: 1600, quality: 80, noise: 18 },
+])('recovers the clock after an extra pass of compression (%j)', async preset => {
+  sample = degrade(sample, preset);
+  await handleUpdate(env, { message });
+  expect(JSON.parse(draft().payload)).toMatchObject({
+    court: '4', date: { d: 16 }, start: { h: 14, mi: 0 }, end: { h: 15, mi: 0 },
+  });
+  expect(bookings()).toEqual([]);
+  expect(groupWrites()).toEqual([]);
+});
+
+it('leaves a blurred 3pm blank when softened type resembles 1pm', async () => {
+  sample = degrade(fixture('holdout-12'), { max: 1360, quality: 77, blur: 1, contrast: -10 });
+  await handleUpdate(env, { message });
+  const payload = JSON.parse(draft().payload);
+  expect(payload.start).toBeNull();
+  expect(payload.date.d).toBe(24);
+  expect(payload.receiptReview.hasPhoto).toBe(false);
+  expect(groupWrites()).toEqual([]);
 });
 
 it('stops calling the same limited AI binding until the UTC reset', async () => {
@@ -158,6 +221,11 @@ it('a direct attachment cannot auto-add even when Cloudflare accepts every field
       : input.question.startsWith('What sport') ? 'Squash' : JSON.stringify({ confirmed: true, court, when }) };
   });
   await handleUpdate(env, { message: { ...message, caption: '/book' } });
+  const form = calls.find(c => c.method === 'sendMessage').body;
+  expect(form.text).toContain('Court 4 · 2pm–3pm');
+  expect(form.text).toContain('16 Dec');
+  expect(form.text.length).toBeLessThan(70);
+  expect(form.reply_markup.inline_keyboard[0][0].text).toContain('group board');
   expect(JSON.parse(draft().payload)).toMatchObject({ court: '4', start: { h: 14 } });
   expect(bookings()).toEqual([]);
   expect(groupWrites()).toEqual([]);

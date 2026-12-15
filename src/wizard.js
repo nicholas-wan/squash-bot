@@ -95,6 +95,23 @@ function chunk(items, size) {
   return rows;
 }
 
+function receiptLines(payload, tz, field) {
+  const review = payload.receiptReview;
+  const slot = [
+    payload.court && 'Court ' + payload.court,
+    payload.start && timeLabel(payload),
+  ].filter(Boolean).join(' · ');
+  const lines = [];
+  if (slot) lines.push('🎾 <b>' + escapeHtml(slot) + '</b>');
+  if (payload.date) lines.push(escapeHtml(dateLabel(payload.date, tz, true)));
+  if (!payload.directGroupId) lines.push('No booking added yet.');
+  if (review.reason) lines.push(escapeHtml(review.reason));
+  if (!review.hasPhoto) lines.push('No screenshot could be saved.');
+  else if (field) lines.push('Changing details removes the screenshot.');
+  if (review.replaced) lines.push('An earlier unfinished form was replaced.');
+  return lines;
+}
+
 function wizardView(id, payload, now, tz) {
   const field = prepareChoices(payload, now, tz);
   // Booked by: a record-keeping picker, reachable only through the
@@ -127,7 +144,7 @@ function wizardView(id, payload, now, tz) {
       payload,
     };
   }
-  const lines = [
+  const lines = payload.receiptReview ? receiptLines(payload, tz, field) : [
     payload.operation === 'edit'
       ? '✏️ <b>Review booking changes</b>'
       : '🎾 <b>Confirm this squash booking</b>',
@@ -136,14 +153,6 @@ function wizardView(id, payload, now, tz) {
     `Court: ${payload.court ? `<b>Court ${escapeHtml(payload.court)}</b>` : '❓ Need your input'}`,
     `Time: ${payload.start ? `<b>${escapeHtml(timeLabel(payload))}</b>` : '❓ Need your input'}`,
   ];
-  if (payload.receiptReview) {
-    if (payload.receiptReview.hasPhoto) lines.push('Changing the date, time or court removes the screenshot.');
-    if (payload.receiptReview.replaced) lines.push('An earlier unfinished form was replaced.');
-    lines.unshift('⚠️ <b>No booking added.</b> ' + escapeHtml(payload.receiptReview.reason),
-      'Check the venue, date, time and court in ActiveSG before confirming. ' +
-      'This only updates SquashBot. This form expires in 30 minutes or at court start, whichever comes first.',
-      payload.receiptReview.hasPhoto ? '' : 'No screenshot could be saved.');
-  }
   if (payload.booker) {
     lines.push(`Booked by: <b>${escapeHtml(payload.booker.name)}</b>${
       payload.booker.typed ? ' (not seated)' : ''}`);
@@ -153,7 +162,9 @@ function wizardView(id, payload, now, tz) {
     lines.push(`Also playing: <b>${payload.companions.players.map(p => escapeHtml(p.name)).join(', ')}</b>`);
   }
   if (payload.companions?.plusOne) lines.push('Guest: <b>+1 for you</b>');
-  if (payload.sourceText) lines.push('', `From: <code>${escapeHtml(payload.sourceText.slice(0, 180))}</code>`);
+  if (payload.sourceText && !payload.receiptReview) {
+    lines.push('', `From: <code>${escapeHtml(payload.sourceText.slice(0, 180))}</code>`);
+  }
   if (payload.issues && payload.issues.length) {
     lines.push('', `⚠️ ${payload.issues.map(escapeHtml).join(' ')}`);
   }
@@ -193,6 +204,15 @@ function wizardView(id, payload, now, tz) {
     keyboard = [...chunk(buttons, 3), [
       { text: '✍️ Type another time', callback_data: `bw:${id}:u:t` },
     ]];
+  } else if (payload.receiptReview) {
+    keyboard = [
+      [{ text: '✅ Add to group board', callback_data: `bw:${id}:y` }],
+      [
+        { text: '✎ Date', callback_data: `bw:${id}:x:d` },
+        { text: '✎ Court', callback_data: `bw:${id}:x:c` },
+        { text: '✎ Time', callback_data: `bw:${id}:x:t` },
+      ],
+    ];
   } else {
     const editing = payload.operation === 'edit';
     lines.push('', editing
@@ -212,7 +232,7 @@ function wizardView(id, payload, now, tz) {
       [{ text: '🕐 Change time', callback_data: `bw:${id}:x:t` }],
     ];
     // Attribution and the free flag. Same Admin: label as every gated button.
-    if (!editing && !payload.receiptReview && !payload.directGroupId) {
+    if (!editing && !payload.directGroupId) {
       const setting = [
         payload.booker && `booked by ${payload.booker.name}`,
         payload.free && (payload.booker ? '🆓 free' : '🆓 free court'),

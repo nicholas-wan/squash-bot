@@ -585,12 +585,13 @@ describe('ActiveSG screenshot booking', () => {
     expect(reviews()).toEqual([]);
   });
 
-  it.each([255, 225])('asks for a visible status if the phone bar hides lettering on background %i', async bg => {
+  it.each([[255, 3], [225, 3], [247, 6]])(
+    'asks for a visible status if the phone bar hides lettering on background %i at width %i', async (bg, width) => {
     const source = PhotonImage.new_from_byteslice(sampleImage(1, true));
     const pixels = source.get_raw_pixels();
     source.free();
     for (let y = 0; y < 45; y++) for (let x = 0; x < 370; x++) {
-      const faint = y >= 12 && y < 24 && x > 100 && x < 270 && (x % 8) < 3;
+      const faint = y >= 12 && y < 24 && x > 90 && x < 280 && (x % 8) < width;
       const p = (y * 370 + x) * 4;
       pixels.fill(faint ? bg - 18 : bg, p, p + 3);
     }

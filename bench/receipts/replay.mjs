@@ -12,7 +12,7 @@ import { degrade } from './generate.mjs';
 const root = join(dirname(fileURLToPath(import.meta.url)), 'out');
 const args = process.argv.slice(2);
 const quota = args.includes('--quota');
-const sets = args.filter(a => !['--stress', '--quota'].includes(a));
+const sets = args.filter(a => !['--stress', '--combined', '--quota'].includes(a));
 if (!sets.length) sets.push('dev', 'holdout');
 const variants = {
   original: null,
@@ -22,6 +22,17 @@ const variants = {
     grain: { max: 1600, quality: 80, noise: 18 },
     dim: { max: 1700, quality: 84, brightness: -18 },
     blur: { max: 1280, quality: 85, blur: 1 },
+  }),
+  // Simulate repeated compression and resizing, including a six-pixel
+  // court number that can lose the crossbar of a four.
+  ...(args.includes('--combined') && {
+    forward: { max: 1152, quality: 48 },
+    small: { max: 850, quality: 70, noise: 8 },
+    night: { max: 1410, quality: 73, brightness: -32, noise: 12 },
+    soft: { max: 1500, quality: 72, blur: 1, brightness: -8 },
+    softsmall: { max: 1140, quality: 60, blur: 1, noise: 6 },
+    compact: { max: 968, quality: 64, brightness: -8, noise: 4 },
+    softened: { max: 1360, quality: 77, blur: 1, contrast: -10 },
   }),
 };
 const read = path => JSON.parse(readFileSync(path, 'utf8'));

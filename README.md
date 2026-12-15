@@ -190,7 +190,9 @@ then updates the pinned board.
 ActiveSG screenshot as a photo, JPEG or PNG. No caption is needed. You can
 also type `/book` with the details there. With a single configured group the
 bot verifies membership, shows a private form and checks membership again
-when you tap **Add booking**. Until you confirm, nothing goes to the board.
+when you confirm. For screenshots, check the short summary and use
+**Date**, **Court** or **Time** to correct a field. Only **Add to group
+board** shares the booking with the group.
 The original upload remains in your direct chat.
 
 Typed `/book` is registered as an ephemeral command in groups. Group photos,
@@ -243,8 +245,8 @@ Most phone screenshots open a private review because the heading or part
 of the receipt has scrolled out of view. If the readings conflict or leave
 out a court or time, the bot checks the printed digits on supported layouts.
 Recovered details always need your approval. Fill in any blank fields from
-ActiveSG and check the venue, date, time and court before tapping **Add
-booking**. Completing a missing field or changing a slot leaves the screenshot
+ActiveSG and check the venue, date, time and court before tapping **Add to
+group board**. Completing a missing field or changing a slot leaves the screenshot
 off the booking. Reviews expire after 30 minutes or at the known start time,
 whichever comes first. Only your latest unfinished form per chat stays active.
 

@@ -133,7 +133,8 @@ function obscuredHeading(width, scale, pixel) {
       if (value < background - 33) dark++;
       else if (value < background - 10) faint++;
     }
-    if (dark < span * 0.01 && faint > span * 0.15 && faint < span * 0.65) run++;
+    // Downsizing can spread faint strokes over two thirds of a scanline.
+    if (dark < span * 0.01 && faint > span * 0.15 && faint < span * 0.75) run++;
     else run = 0;
     if (run >= 9 * scale) return true;
   }

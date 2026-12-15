@@ -41,12 +41,33 @@ function scrollBars(pixels, width, height, threshold) {
   return ignored;
 }
 
+// Estimate paper white on a sparse grid. For a dim image, the usual
+// cutoff can turn grey separators or the page border into rows of text.
+function dimming(pixels, width, height) {
+  const samples = [];
+  for (let y = 1; y < 20; y++) for (let x = 1; x < 20; x++) {
+    const i = Math.floor(y * height / 20) * width + Math.floor(x * width / 20);
+    samples.push(pixels[i * 4 + 1]);
+  }
+  const white = samples.sort((a, b) => a - b)[Math.floor(samples.length * 0.9)];
+  return white < 245 ? Math.min(48, 255 - white) : 0;
+}
+
 // ActiveSG's What, Where and When have aligned labels. Address lines
 // start in the value column, as does the court line directly below When.
 // Include only the first Who line. Locate the payment block separately.
-function bounds(pixels, width, height, threshold = 166) {
+function bounds(pixels, width, height, threshold = 166, retry = false) {
   const rows = [];
   const ignored = scrollBars(pixels, width, height, threshold);
+  // JPEG can leave a broken one-pixel fringe next to a continuous scroll
+  // bar. Only ignore it on a booking-only retry. Never widen a proof crop
+  // or enable a payment check from this less certain layout.
+  if (retry) {
+    const bars = ignored.slice();
+    for (let x = 0; x < width; x++) {
+      if (bars[x]) ignored.fill(1, Math.max(0, x - 1), x + 2);
+    }
+  }
   for (let y = 0; y < height; y++) {
     let first = width, last = 0, count = 0;
     for (let x = 0, p = 4 * y * width; x < width; x++, p += 4) {
@@ -118,7 +139,7 @@ function bounds(pixels, width, height, threshold = 166) {
     // Payment heading, line item, subtotal, GST, total, receipt ID, date,
     // issuer. Match the right-aligned amounts as well as the left heading.
     // Never span the private lines between the name and the receipt.
-    for (let k = last + 1; threshold === 166 && k + 7 < rows.length; k++) {
+    for (let k = last + 1; !retry && k + 7 < rows.length; k++) {
       const [title, item, net, tax, total, ref, date, issuer] = rows.slice(k, k + 8);
       if (title.start - rows[last].end > 360 * unit) break;
       if (rows.slice(k, k + 8).some(row => row.end - row.start > 25 * unit)) continue;
@@ -143,7 +164,14 @@ function bounds(pixels, width, height, threshold = 166) {
   // Resizing and blur can wash out the grey address and court. Retry only a
   // missing layout. Never turn two candidates into a single booking. On this
   // pass keep just the booking, so it cannot enable automatic import.
-  if (!hits.length && threshold < 216) return bounds(pixels, width, height, threshold === 166 ? 190 : 216);
+  if (!hits.length) {
+    if (!retry) {
+      const dim = dimming(pixels, width, height);
+      if (dim || ignored.includes(1)) return bounds(pixels, width, height, threshold - dim, true);
+    }
+    const next = [190, 216, 232].find(level => level > threshold);
+    if (next) return bounds(pixels, width, height, next, true);
+  }
   return hits.length === 1 ? hits[0] : null;
 }
 

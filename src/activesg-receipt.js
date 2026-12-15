@@ -486,10 +486,10 @@ function localReview(details, jpeg, trace, readings, now) {
       || r.timing.endsAt !== timing.endsAt))) timing = null;
   const booking = court && timing ? { court, ...timing } : null;
   const partial = booking ? null : { court, date, timing };
-  const review = (trace.fallback === 'quota' ? 'AI allowance reached. ' : '')
-    + 'I used the local reader. Check that ActiveSG shows a confirmed booking at Yio Chu Kang'
-    + (partial ? ' and fill in the missing details.' : ' before approving.');
-  const keep = booking && local.venue === 'Yio Chu Kang Squash Centre';
+  const atYck = local.venue === 'Yio Chu Kang Squash Centre';
+  const review = atYck ? 'Check your Yio Chu Kang confirmation in ActiveSG.'
+    : '⚠️ Venue unverified. Only add confirmed Yio Chu Kang bookings.';
+  const keep = booking && atYck;
   logImport({ ...trace, outcome: 'review', local: true, partial: !!partial });
   return { booking, partial, jpeg: keep ? jpeg : null, details, review };
 }

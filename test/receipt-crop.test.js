@@ -65,6 +65,17 @@ it('ignores a scroll indicator at the edge of the screenshot', () => {
   })).toBe(532);
 });
 
+it('tolerates a broken fringe beside a scrollbar only in a booking-only crop', () => {
+  const height = cropWith(dot => {
+    for (let y = 40; y < 700; y++) {
+      dot(360, y);
+      if (y % 3) dot(359, y);
+    }
+  });
+  expect(height).toBeGreaterThan(250);
+  expect(height).toBeLessThan(300);
+});
+
 // At desktop scale a descender can leave a sliver row just under its line.
 it('merges a descender sliver into the line above it', () => {
   expect(cropWith(dot => {
@@ -72,12 +83,12 @@ it('merges a descender sliver into the line above it', () => {
   })).toBe(532);
 });
 
-it('recovers faint courts without enabling automatic payment verification', () => {
+it.each([202, 225])('recovers faint courts at %i without enabling automatic payment verification', value => {
   const source = PhotonImage.new_from_byteslice(sampleImage(1, true, true));
   const pixels = source.get_raw_pixels();
   source.free();
   for (let y = 260; y < 273; y++) {
-    for (let x = 85; x < 210; x++) pixels.fill(202, (y * 370 + x) * 4, (y * 370 + x) * 4 + 3);
+    for (let x = 85; x < 210; x++) pixels.fill(value, (y * 370 + x) * 4, (y * 370 + x) * 4 + 3);
   }
   const image = new PhotonImage(pixels, 370, 730);
   const details = {};

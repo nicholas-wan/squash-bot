@@ -1160,7 +1160,7 @@ async function bookReceipt(env, msg, attachment, captionArgs, identities, direct
     }
     const { booking, partial, jpeg, details: crop, review } = await bookingFromReceipt(env, attachment);
     if (review || directGroupId) {
-      await reviewReceipt(env, msg, booking, companions, review || 'Confirm before adding to the group board.',
+      await reviewReceipt(env, msg, booking, companions, review,
         jpeg, partial, directGroupId);
       return;
     }
@@ -1213,8 +1213,8 @@ async function directBooking(env, msg, callback) {
     const command = text.match(/^\/book(?:@(\w+))?(?:[,.!:;]?\s+|$)([\s\S]*)$/i);
     if (command?.[1] && (await botUsername(env)) !== command[1].toLowerCase()) return;
     if (!command && (!upload || text.startsWith('/'))) {
-      return tell('Send an ActiveSG screenshot here, or type <code>/book tomorrow c4 9pm</code>. ' +
-        'I’ll show you a private form. Only a confirmed booking goes on the group board.');
+      return tell('Send an ActiveSG screenshot or type <code>/book tomorrow c4 9pm</code>.\n' +
+        'Only confirmed bookings go on the group board.');
     }
     await rememberSender(env, { id: group }, from);
     const args = (command?.[2] ?? text).trim();

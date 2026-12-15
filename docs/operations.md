@@ -76,6 +76,11 @@ Run `npm run eval:receipts:offline -- dev holdout real --quota --stress`
 to simulate the quota refusal. This mode uses only pixels and expected
 results and never loads saved model answers. It counts manual fields and
 rejections separately and fails on wrong suggestions or unsafe approvals.
+Add `--combined` for a second series with repeated JPEG compression,
+resizing, blur and darker backgrounds. These are variants of the same
+underlying images. A replay without `--quota` reuses the saved responses
+to the original screenshots, even for transformed inputs. It cannot
+measure how the cloud model would read newly degraded images.
 
 With one configured group, a member can DM the bot a screenshot or a typed
 `/book`. Each request and button checks live group membership. Drafts belong
@@ -88,16 +93,23 @@ Photos are private only when sent in a direct chat.
 
 **Local image checks**
 
-The layout detector ignores edge scrollbars. If no layout is found, a
-second pass looks for lighter text. That pass can only return booking
-details and cannot enable automatic import. Both passes stop on ambiguous
-layouts. On a recognized card, `src/receipt-hints.js` samples the court
+The layout detector ignores edge scrollbars. If no layout is found, it
+checks for dimmed backgrounds, compression artifacts along a scrollbar
+and faint lettering. Retries can only return booking details and cannot
+enable automatic import. Multiple matching cards stop the search.
+On a recognized card, `src/receipt-hints.js` samples the court
 and When lines directly from decoded pixels. It compares digit shapes
 against small hand-drawn masks, requiring both a strong match and separation
 from the next candidate. A score measures similarity, not probability.
 The narrow fallback covers courts 01–05 and single-digit hours on the
 hour with a readable am/pm marker. It never infers an end from a payment
 item. It adds no model requests.
+
+The local reader also checks complete date and time lines at several
+contrast levels. It compares unclear shapes with softened versions of the
+printed labels. A blurred 3 can resemble a 1, so the reader needs clearer
+evidence to suggest a single 1 as the hour or court. The date still has
+to agree with the printed weekday.
 
 Recovered fields require review. Where evidence is insufficient, the
 existing private picker asks for missing details. Incomplete proposals
