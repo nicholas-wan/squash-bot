@@ -40,7 +40,8 @@
     "test": "vitest run",
     "bench": "node bench/latency.mjs",
     "eval:receipts:data": "node bench/receipts/generate.mjs",
-    "eval:receipts": "node bench/receipt-eval.mjs"
+    "eval:receipts": "node bench/receipt-eval.mjs",
+    "eval:receipts:offline": "node bench/receipts/replay.mjs"
   },
   "devDependencies": {
     "vitest": "^4.1.10",

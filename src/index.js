@@ -1155,9 +1155,9 @@ async function bookReceipt(env, msg, attachment, captionArgs, identities) {
     if (invalidArgs || guestCount > 1 || /(^|[\s,])(?:\+\d|@)/.test(details)) {
       throw new BookingParseError('Use player tags and at most one guest, for example /book @alice +1.');
     }
-    const { booking, jpeg, details: crop, review } = await bookingFromReceipt(env, attachment);
+    const { booking, partial, jpeg, details: crop, review } = await bookingFromReceipt(env, attachment);
     if (review) {
-      await reviewReceipt(env, msg, booking, companions, review, jpeg);
+      await reviewReceipt(env, msg, booking, companions, review, jpeg, partial);
       return;
     }
     await addBooking(env, msg.chat.id, booking, msg.from, 'ActiveSG screenshot', {

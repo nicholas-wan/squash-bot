@@ -1,4 +1,5 @@
 import { PhotonImage } from '@cf-wasm/photon';
+import { receiptHints } from './receipt-hints.js';
 
 // Inspect dimensions before allocating uncompressed RGBA pixels in the Worker.
 function dimensions(bytes) {
@@ -22,7 +23,7 @@ function dimensions(bytes) {
 // review without a photo (15 Dec 2026). Columns near either edge with an
 // unbroken dark run taller than any line of text are left out of the scan.
 // Text at the edge is kept: no glyph is that tall.
-function scrollBars(pixels, width, height) {
+function scrollBars(pixels, width, height, threshold) {
   const ignored = new Uint8Array(width);
   const band = Math.ceil(width * 0.06);
   const tallest = Math.max(24, Math.ceil(height * 0.025));
@@ -30,7 +31,7 @@ function scrollBars(pixels, width, height) {
     if (x === band) x = Math.max(band, width - band);
     let run = 0;
     for (let y = 0, p = 4 * x; y < height; y++, p += 4 * width) {
-      run = pixels[p + 3] === 255 && pixels[p + 1] < 166 ? run + 1 : 0;
+      run = pixels[p + 3] === 255 && pixels[p + 1] < threshold ? run + 1 : 0;
       if (run > tallest) {
         ignored[x] = 1;
         break;
@@ -43,9 +44,9 @@ function scrollBars(pixels, width, height) {
 // ActiveSG's What, Where and When have aligned labels. Address lines
 // start in the value column, as does the court line directly below When.
 // Include only the first Who line. Locate the payment block separately.
-function bounds(pixels, width, height) {
+function bounds(pixels, width, height, threshold = 166) {
   const rows = [];
-  const ignored = scrollBars(pixels, width, height);
+  const ignored = scrollBars(pixels, width, height, threshold);
   for (let y = 0; y < height; y++) {
     let first = width, last = 0, count = 0;
     for (let x = 0, p = 4 * y * width; x < width; x++, p += 4) {
@@ -54,7 +55,7 @@ function bounds(pixels, width, height) {
         pixels.fill(255, p, p + 4);
         continue;
       }
-      if (pixels[p + 1] >= 166 || ignored[x]) continue;
+      if (pixels[p + 1] >= threshold || ignored[x]) continue;
       first = Math.min(first, x);
       last = x;
       count++;
@@ -117,7 +118,7 @@ function bounds(pixels, width, height) {
     // Payment heading, line item, subtotal, GST, total, receipt ID, date,
     // issuer. Match the right-aligned amounts as well as the left heading.
     // Never span the private lines between the name and the receipt.
-    for (let k = last + 1; k + 7 < rows.length; k++) {
+    for (let k = last + 1; threshold === 166 && k + 7 < rows.length; k++) {
       const [title, item, net, tax, total, ref, date, issuer] = rows.slice(k, k + 8);
       if (title.start - rows[last].end > 360 * unit) break;
       if (rows.slice(k, k + 8).some(row => row.end - row.start > 25 * unit)) continue;
@@ -135,9 +136,14 @@ function bounds(pixels, width, height) {
       break;
     }
     hits.push({ left: Math.max(0, what.left - pad), right: Math.min(width, right + pad), sections, pad, hasName: Boolean(hasName),
+      unit, when, court,
       slot: [Math.max(what.end + 1, where.start - pad), Math.min(rows[j + 2]?.start ?? height, court.end + pad)],
       slotRight: Math.min(width, Math.max(where.right, when.right, court.right) + pad), payment });
   }
+  // Resizing and blur can wash out the grey address and court. Retry only a
+  // missing layout. Never turn two candidates into a single booking. On this
+  // pass keep just the booking, so it cannot enable automatic import.
+  if (!hits.length && threshold === 166) return bounds(pixels, width, height, 216);
   return hits.length === 1 ? hits[0] : null;
 }
 
@@ -186,6 +192,7 @@ export function cropReceipt(bytes, details = {}) {
     }
     details.hasName = box.hasName;
     details.hasPayment = sections.length === 2;
+    details.hints = receiptHints(pixels, width, height, box);
     return jpeg;
   } catch {
     return null;

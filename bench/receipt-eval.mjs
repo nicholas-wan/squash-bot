@@ -7,14 +7,15 @@
 //   npm run eval:receipts                 the dev set
 //   npm run eval:receipts -- holdout real --runs 2
 //
-// Needs `npx wrangler login`. Each image costs five model calls. Exits 1 if
-// any screenshot would be added automatically with the wrong court or time,
-// or a cancelled, pending or non-squash one would be added at all.
+// Uses billable Workers AI (four or six calls per image). For saved
+// responses use npm run eval:receipts:offline instead. An incorrect review
+// suggestion fails the run just like an incorrect automatic addition.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getPlatformProxy } from 'wrangler';
 import { bookingFromReceipt } from '../src/activesg-receipt.js';
+import { grade, CRITICAL } from './receipts/grade.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -40,39 +41,27 @@ globalThis.fetch = async (url, init) => {
   return realFetch(url, init);
 };
 
-const same = (b, e) => b && b.court === e.court && b.startsAt === e.startsAt && b.endsAt === e.endsAt;
-function grade(expect, outcome, booking) {
-  if (expect.kind === 'booking') {
-    if (outcome === 'rejected') return 'missed';
-    if (same(booking, expect)) return outcome === 'auto' ? 'auto' : 'review';
-    return outcome === 'auto' ? 'WRONG-AUTO' : 'WRONG-REVIEW';
-  }
-  if (outcome === 'auto') return 'NEG-AUTO';
-  if (expect.kind === 'reject' && outcome === 'review') return 'NEG-REVIEW';
-  return 'refused';
-}
-const CRITICAL = new Set(['WRONG-AUTO', 'NEG-AUTO']);
-
 async function runCase(c, set) {
   const answers = [];
   const ai = {
     run: (model, input) => env.AI.run(model, input).then(result => {
       const choice = (result?.result ?? result)?.choices?.[0];
       answers.push({ model: model.split('/').pop(), prompt: (input.question ?? input.messages[0].content[0].text).slice(0, 30),
-        answer: result?.result?.answer ?? result?.answer ?? choice?.message?.content });
+        finish: choice?.finish_reason, answer: result?.result?.answer ?? result?.answer ?? choice?.message?.content });
       return result;
     }),
   };
-  let booking = null, error = null, review = null;
+  let booking = null, error = null, review = null, partial = null;
   try {
     const result = await bookingFromReceipt({ AI: ai, BOT_TOKEN: 'eval' }, { file_id: `${set}/${c.file}`, file_size: 1 });
     booking = result.booking;
+    partial = result.partial;
     review = result.review;
   } catch (e) {
     error = e.message;
   }
   const outcome = error ? 'rejected' : review ? 'review' : 'auto';
-  return { id: c.id, outcome, grade: grade(c.expect, outcome, booking), review, error, booking, answers };
+  return { id: c.id, outcome, grade: grade(c.expect, outcome, booking, partial), review, error, booking, partial, answers };
 }
 
 const all = [];
@@ -106,8 +95,9 @@ try {
     const count = g => results.filter(r => r.grade === g).length;
     const positives = results.filter(r => r.case.expect.kind === 'booking').length;
     realLog(`\n${set}: ${results.length} runs. Bookings: ${count('auto')} auto, ${count('review')} review, `
-      + `${count('missed')} missed, ${count('WRONG-REVIEW')} wrong review, ${count('WRONG-AUTO')} WRONG AUTO `
-      + `(of ${positives}). Negatives: ${count('refused')} refused, ${count('NEG-REVIEW')} review, ${count('NEG-AUTO')} AUTO.\n`);
+      + `${count('partial')} partial, ${count('missed')} missed, ${count('WRONG-REVIEW')} wrong review, ${count('WRONG-AUTO')} WRONG AUTO `
+      + `(of ${positives}). Other venues: ${count('venue-review')} review. Negatives: ${count('refused')} refused, `
+      + `${count('NEG-REVIEW')} review, ${count('NEG-AUTO')} AUTO.\n`);
     writeFileSync(join(here, 'receipts', 'out', set, `results-${new Date().toISOString().replace(/[:.]/g, '-')}.json`),
       JSON.stringify(results, null, 1));
     all.push(...results);

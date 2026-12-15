@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { restoreBoardButtons, runMaintenance, updateBoard, updateBooking } from '../src/bookings.js';
 import { pruneBookingDrafts } from '../src/wizard.js';
@@ -500,7 +501,165 @@ describe('ActiveSG screenshot booking', () => {
     expect(privateMessages()[0].text).toContain('No booking added');
   });
 
+  function useImage(bytes) {
+    const send = globalThis.fetch;
+    vi.stubGlobal('fetch', (url, init) => url.includes('/file/bot') ? new Response(bytes) : send(url, init));
+  }
+
+  function readPair(first, second) {
+    for (const fields of [first, second]) {
+      readDetails.mockResolvedValueOnce({ answer: JSON.stringify({ ...receipt, ...fields }) });
+    }
+  }
+
+  function draft() {
+    return JSON.parse(sql.prepare('SELECT payload FROM booking_drafts').get().payload);
+  }
+
+  // The JPEGs are invented TEST PLAYER examples from bench/receipts/page.html.
+  // No real screenshot, API access or generated dataset directory is needed.
+  it.each([
+    ['holdout-25', { court: 'Squash Court 01', when: 'Wed, 16 Dec, 9:00 pm' },
+      { court: 'Squash Court 09', when: 'Wed, 16 Dec, 2:00 pm' }, '4', 16, 14, 6],
+    ['holdout-12', { court: 'Squash Court 01', when: 'Thu, 24 Dec' },
+      { court: 'Squash Court 01', when: 'Thu, 24 Dec' }, '1', 24, 15, 4],
+    ['dev-24', { court: 'Squash Court 07', when: 'Sun, 20 Dec, 5:00 pm - 6:00 pm' },
+      { court: 'Squash Court 09', when: 'Sun, 20 Dec, 5:00 pm' }, '4', 20, 17, 4],
+  ])('recovers the exact slot in %s for review with no extra calls', async (id, a, b, court, day, hour, callsExpected) => {
+    useImage(readFileSync(new URL(`./fixtures/receipts/${id}.jpg`, import.meta.url)));
+    readPair(a, b);
+    readIndependent.mockRejectedValue(new Error('unavailable'));
+    await handleUpdate(env, { message: photoCommand });
+    onlyDraft();
+    expect(env.AI.run).toHaveBeenCalledTimes(callsExpected);
+    expect(draft()).toMatchObject({
+      date: { y: 2026, mo: 12, d: day }, court, start: { h: hour, mi: 0 }, end: { h: hour + 1, mi: 0 },
+      receiptReview: { hasPhoto: true },
+    });
+    await tap(member, 'bw:1:y');
+    onlyDraft();
+    await tap(from, 'bw:1:y');
+    expect(bookings()).toMatchObject([{ court, starts_at: Date.UTC(2026, 11, day, hour - 8) }]);
+  });
+
+  it('never lets the first answer win a time conflict hidden by a copied court', async () => {
+    useImage(sampleImage());
+    readPair({ court: 'Squash Court 01' }, { court: 'Squash Court 09', when: 'Sun, 13 Dec, 2 pm' });
+    await handleUpdate(env, { message: { ...photoCommand, caption: '/book @Alice' } });
+    onlyDraft();
+    expect(draft()).toMatchObject({ date: { d: 13 }, court: null, start: null, end: null });
+    expect(privateMessages()[0].reply_markup.inline_keyboard.flat().some(b => b.callback_data === 'bw:1:y')).toBe(false);
+    expect(reviews()[0].size).toBeNull();
+    await tap(from, 'bw:1:y');
+    expect(bookings()).toEqual([]);
+    await tap(from, 'bw:1:c:3');
+    await tap(from, 'bw:1:t:3');
+    await tap(from, 'bw:1:y');
+    expect(bookings()).toMatchObject([{ court: '4', starts_at: Date.UTC(2026, 11, 13, 9), screenshot_file_id: null }]);
+    expect(roster().map(p => p.slug)).toContain('@alice');
+  });
+
+  it('uses a verified crop to break a tie without promoting a review to automatic', async () => {
+    readPair({ court: 'Squash Court 01', when: 'Sun, 13 Dec, 2 pm' }, {});
+    await handleUpdate(env, { message: photoCommand });
+    onlyDraft();
+    expect(draft()).toMatchObject({ court: '2', start: { h: 21 } });
+  });
+
+  it('requires a time choice for two date-only answers without readable pixels', async () => {
+    useImage(sampleImage());
+    readPair({ when: 'Sun, 13 Dec' }, { when: 'Sun, 13 Dec' });
+    await handleUpdate(env, { message: photoCommand });
+    onlyDraft();
+    expect(draft()).toMatchObject({ court: '2', date: { d: 13 }, start: null, end: null });
+    expect(privateMessages()[0].text).toContain('What time?');
+    await tap(from, 'bw:1:y');
+    expect(bookings()).toEqual([]);
+  });
+
+  it('does not turn two unrelated partial readings into a complete booking', async () => {
+    useImage(sampleImage());
+    readPair({ when: 'Sun, 13 Dec' }, { court: 'Squash Court 09' });
+    await handleUpdate(env, { message: photoCommand });
+    expect(bookings()).toEqual([]);
+    expect(reviews()).toEqual([]);
+  });
+
+  it.each([255, 225])('asks for a visible status if the phone bar hides lettering on background %i', async bg => {
+    const source = PhotonImage.new_from_byteslice(sampleImage(1, true));
+    const pixels = source.get_raw_pixels();
+    source.free();
+    for (let y = 0; y < 45; y++) for (let x = 0; x < 370; x++) {
+      const faint = y >= 12 && y < 24 && x > 100 && x < 270 && (x % 8) < 3;
+      const p = (y * 370 + x) * 4;
+      pixels.fill(faint ? bg - 18 : bg, p, p + 3);
+    }
+    const image = new PhotonImage(pixels, 370, 400);
+    try { useImage(image.get_bytes()); } finally { image.free(); }
+    readStatus.mockResolvedValue({ answer: 'BOOKING DETAILS' });
+    await handleUpdate(env, { message: photoCommand });
+    expect(bookings()).toEqual([]);
+    expect(reviews()).toEqual([]);
+    expect(privateMessages()[0].text).toContain('status is obscured');
+  });
+
+  it('refuses a repeated key even when the last value looks legitimate', async () => {
+    readDetails.mockResolvedValueOnce({ answer:
+      '{"confirmed":false,"confirmed":true,"when":"Sun, 13 Dec, 9 pm","court":"Squash Court 02"}' });
+    await handleUpdate(env, { message: photoCommand });
+    expect(bookings()).toEqual([]);
+    expect(reviews()).toEqual([]);
+  });
+
+  it('keeps only the agreed time when an independent reader contradicts the court', async () => {
+    slot.court = 'Squash Court 04';
+    await handleUpdate(env, { message: photoCommand });
+    onlyDraft();
+    expect(draft()).toMatchObject({ court: null, start: { h: 21 } });
+    expect(reviews()[0].size).toBeNull();
+  });
+
+  it('does not treat agreement on a start time as agreement on duration', async () => {
+    readPair({}, { when: 'Sun, 13 Dec, 9 pm - 9:30 pm' });
+    readIndependent.mockRejectedValueOnce(new Error('unavailable'));
+    await handleUpdate(env, { message: photoCommand });
+    onlyDraft();
+    expect(draft()).toMatchObject({ start: null, end: null });
+  });
+
+  it('never combines votes for different days', async () => {
+    readPair({}, { when: 'Mon, 14 Dec, 9 pm' });
+    await handleUpdate(env, { message: photoCommand });
+    expect(bookings()).toEqual([]);
+    expect(reviews()).toEqual([]);
+  });
+
+  it('requires a weekday in both readings even if the independent reader agrees', async () => {
+    readPair({ when: '13 Dec 2026, 9 pm' }, {});
+    await handleUpdate(env, { message: photoCommand });
+    onlyDraft();
+  });
+
+  it('does not prefill the time when a payment item contradicts it', async () => {
+    payment.slot = '13 Dec, 8 pm';
+    await handleUpdate(env, { message: photoCommand });
+    onlyDraft();
+    expect(draft()).toMatchObject({ court: '2', start: null });
+  });
+
+  it.each([
+    { confirmed: true, when: receipt.when, cancelled: true },
+    { confirmed: true, court: 'Squash Court 07', when: 'Fri, 11 Dec, 9 pm' },
+    { confirmed: true, court: 'Tennis Court 01', when: receipt.when },
+  ])('retains the veto even with an incomplete or misleading reading %j', async fields => {
+    readDetails.mockResolvedValueOnce({ answer: JSON.stringify(fields) });
+    await handleUpdate(env, { message: photoCommand });
+    expect(bookings()).toEqual([]);
+    expect(reviews()).toEqual([]);
+  });
+
   it.each(['Booking cancelled', 'Payment pending', 'Pending', 'Booking confirmed but cancelled',
+    'Payment required', 'Booking not yet confirmed', 'Unpaid', 'Awaiting payment', 'Payment unsuccessful',
     'This booking was cancelled and refunded.'])(
     'refuses an inactive status %s even when both reads agree', async status => {
       readStatus.mockResolvedValue({ answer: status });

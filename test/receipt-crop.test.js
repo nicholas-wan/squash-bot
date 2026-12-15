@@ -72,6 +72,38 @@ it('merges a descender sliver into the line above it', () => {
   })).toBe(532);
 });
 
+it('recovers faint courts without enabling automatic payment verification', () => {
+  const source = PhotonImage.new_from_byteslice(sampleImage(1, true, true));
+  const pixels = source.get_raw_pixels();
+  source.free();
+  for (let y = 260; y < 273; y++) {
+    for (let x = 85; x < 210; x++) pixels.fill(202, (y * 370 + x) * 4, (y * 370 + x) * 4 + 3);
+  }
+  const image = new PhotonImage(pixels, 370, 730);
+  const details = {};
+  try {
+    expect(cropReceipt(image.get_bytes(), details)).not.toBeNull();
+    expect(details).toMatchObject({ hasPayment: false, hints: { court: null, hour: null } });
+    expect(details.payment).toBeUndefined();
+    expect(details.slot).toBeUndefined();
+  } finally { image.free(); }
+});
+
+it('cannot use the fainter threshold to pick one of two booking cards', () => {
+  const source = PhotonImage.new_from_byteslice(sampleImage(1, true));
+  const pixels = source.get_raw_pixels();
+  source.free();
+  const twoCards = new Uint8Array(pixels.length * 2);
+  twoCards.set(pixels);
+  twoCards.set(pixels, pixels.length);
+  const image = new PhotonImage(twoCards, 370, 800);
+  const details = {};
+  try {
+    expect(cropReceipt(image.get_bytes(), details)).toBeNull();
+    expect(details).toEqual({});
+  } finally { image.free(); }
+});
+
 it.each([false, true])('keeps the name and crops before the private line (PNG %s)', png => {
   const image = PhotonImage.new_from_byteslice(cropReceipt(sampleImage(2, png)));
   try {

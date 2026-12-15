@@ -224,27 +224,28 @@ payment section. It skips intervening ID and phone rows. Access ends at court en
 Maintenance deletes expired crops and requests removal of private copies.
 Cancelling or changing a court or time also clears the crop.
 
-Automatic imports require two matching full-image reads whose weekday fits
-the date, the **Booking confirmed** heading, squash on the What line, a
+Automatic imports require two matching full-image reads whose weekdays fit
+the date, an active booking status, squash on the What line, a
 separate model reading the venue, court and slot, and a matching squash
 date and start time from the payment item. The automatic path is limited
 to Yio Chu Kang Squash Centre courts 1–5, the next 14 days and at most
 two hours. A start without an end means one hour. The receipt check does
 not check the amount paid, verify a live reservation or reserve a court.
 
-Anything short of that opens a private form instead: only one usable
-reading, readings that disagree, no weekday, the heading or the payment
-receipt scrolled out of view, an unusual date or length, or a failed
-independent check. A phone screenshot rarely shows both the heading and the
-whole payment receipt, so most imports land here. Check ActiveSG before
-approving. The review expires after 30 minutes or at play, whichever comes
-first. Only the latest unfinished form per sender per chat remains active.
-Corrections drop the old proof.
+Most phone screenshots open a private review because the heading or part
+of the receipt has scrolled out of view. If the readings conflict or leave
+out a court or time, the bot checks the printed digits on supported layouts.
+Recovered details always need your approval. Fill in any blank fields from
+ActiveSG and check the venue, date, time and court before tapping **Add
+booking**. Completing a missing field or changing a slot leaves the screenshot
+off the booking. Reviews expire after 30 minutes or at the known start time,
+whichever comes first. Only your latest unfinished form per chat stays active.
 
 The bot refuses, with no form, a status that reads cancelled, pending,
 failed or refunded, a sport other than squash, a reading that says the
 booking is not confirmed, a time that has passed, and an image where
-nothing usable was read. Resend a clear image or enter `/book`.
+nothing usable was read. If the readings show different dates or the phone
+bar obscures the status, resend a clear image or enter `/book`.
 
 | Command | Who | What it does |
 |---|---|---|
@@ -266,6 +267,11 @@ npm test
 The suite uses [Vitest](https://vitest.dev/) and runs the database tests
 against an in-memory SQLite copy of the schema. GitHub Actions runs it on every
 push and pull request.
+
+The screenshot regression tests use invented images and simulated replies.
+With locally saved evaluation data, `npm run eval:receipts:offline` also
+replays the parser and cropper without network access. The separate live
+evaluation uses billable Workers AI. See [operations](docs/operations.md).
 
 ## Project structure
 

@@ -435,6 +435,11 @@ export const CLOSE_HOUR = 22;
 
 export function bookingFromDraft(draft, nowMs = Date.now(), tz = 'Asia/Singapore') {
   if (!draftComplete(draft)) throw new BookingParseError('The booking still needs a date, court, and start time.');
+  return { court: String(draft.court), ...timingFromDraft(draft, nowMs, tz) };
+}
+
+// Receipt readings may agree on a slot while the court is still unreadable.
+export function timingFromDraft(draft, nowMs, tz) {
   const { y, mo, d } = draft.date;
   const startsAt = zonedEpoch(y, mo, d, draft.start.h, draft.start.mi, tz);
   if (!validLocalDate(startsAt, { y, mo, d, h: draft.start.h, mi: draft.start.mi }, tz)) {
@@ -479,7 +484,7 @@ export function bookingFromDraft(draft, nowMs = Date.now(), tz = 'Asia/Singapore
   const preReminderAt = startsAt - 2 * HOUR;
   const skipPreReminder = preReminderAt - reminderAt < 2 * HOUR
     || startMinutes - 120 < OPEN_HOUR * 60;
-  return { court: String(draft.court), startsAt, endsAt, reminderAt, skipPreReminder };
+  return { startsAt, endsAt, reminderAt, skipPreReminder };
 }
 
 export function parseField(field, text, nowMs = Date.now(), tz = 'Asia/Singapore') {

@@ -412,18 +412,22 @@ export async function beginBooking(env, msg, text, {
   return startWizard(env, msg, text, payload, callbackQueryId, null, sourceMessageId);
 }
 
-export async function reviewReceipt(env, msg, booking, companions, reason, jpeg) {
+export async function reviewReceipt(env, msg, booking, companions, reason, jpeg, partial = null) {
   const tz = await getTimezone(env, msg.chat.id);
-  const start = localParts(booking.startsAt, tz);
-  const end = localParts(booking.endsAt, tz);
-  const expiresAt = Math.min(booking.startsAt, Date.now() + REVIEW_LIFETIME_MS);
+  // Incomplete readings use the ordinary field picker. No Add button until
+  // all fields are set, and no photo attached to a manually completed slot.
+  const timing = booking ?? partial.timing;
+  const start = timing && localParts(timing.startsAt, tz);
+  const end = timing && localParts(timing.endsAt, tz);
+  const expiresAt = Math.min(timing?.startsAt ?? partial?.deadline ?? Infinity, Date.now() + REVIEW_LIFETIME_MS);
   const payload = {
     operation: 'add', bookingId: null, sourceText: 'ActiveSG screenshot (manual review)',
-    date: { y: start.y, mo: start.mo, d: start.d }, court: booking.court,
-    start: { h: start.h, mi: start.mi }, end: { h: end.h, mi: end.mi },
+    date: partial ? partial.date : { y: start.y, mo: start.mo, d: start.d },
+    court: partial ? partial.court : booking.court,
+    start: start && { h: start.h, mi: start.mi }, end: end && { h: end.h, mi: end.mi },
     dateChoices: [], courtChoices: [], timeChoices: [], issues: [], conflicts: [], companions,
     receiptReview: { reason, expiresAt, hasPhoto: Boolean(jpeg),
-      court: booking.court, startsAt: booking.startsAt, endsAt: booking.endsAt },
+      court: booking?.court, startsAt: booking?.startsAt, endsAt: booking?.endsAt },
   };
   return startWizard(env, msg, payload.sourceText, payload, null, null, null, jpeg);
 }
