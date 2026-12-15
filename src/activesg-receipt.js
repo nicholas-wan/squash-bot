@@ -1,5 +1,6 @@
 import { BookingParseError, timingFromDraft } from './parser.js';
 import { cropReceipt } from './receipt-crop.js';
+import { readLocalLayout } from './receipt-local.js';
 import { telegram } from './telegram.js';
 import { localParts, monthNumber } from './time.js';
 
@@ -79,14 +80,14 @@ function sportOf(text) {
 
 const BOOK_CAPTION = /^\/book(?:@\w+)?(?=[\s,.:;!]|$)/i;
 
-export function receiptAttachment(msg, env) {
+export function receiptAttachment(msg, env, direct = false) {
   if (!msg || msg.animation || msg.sender_chat || !msg.from?.id) return null;
   const caption = msg.caption?.trim() || '';
   const explicit = BOOK_CAPTION.test(caption);
   // Only a pinned account can opt into automatic deletion. Leave commands
   // for other bots alone, including captions that name a different command.
   const owner = msg.from.id === Number(env?.OWNER_USER_ID);
-  if (!explicit && (!owner || /^\/\w+@\w+/.test(caption))) return null;
+  if (!explicit && ((!owner && !direct) || /^\/\w+@\w+/.test(caption))) return null;
   const command = explicit ? caption : null;
   if (msg.photo?.length) {
     const photo = msg.photo.reduce((largest, photo) =>
@@ -444,8 +445,56 @@ function logImport(trace) {
   console.log(`Receipt import ${JSON.stringify(trace)}`);
 }
 
+// Remember a confirmed quota rejection on this binding in warm Workers.
+// Other errors can recover immediately. Never retry an image on a paid service.
+const limited = new WeakMap();
+function failureKind(error) {
+  const message = [error?.code, error?.message, error?.cause?.message].join(' ');
+  if (/\b(?:3036|4006)\b|daily free allocation|neuron limit/i.test(message)) return 'quota';
+  return /timed? ?out|timeout/i.test(message) ? 'timeout' : 'unavailable';
+}
+
+function localReview(details, jpeg, trace, readings, now) {
+  const local = details.local;
+  const refuse = (reason, message) => {
+    logImport({ ...trace, outcome: 'rejected', reason });
+    throw new BookingParseError(message);
+  };
+  if (!local || !jpeg) return refuse('layout', UNREADABLE);
+  if (local.status === 'inactive' || local.sport !== 'Squash') return refuse('unsupported', NOT_CONFIRMED);
+  // A visible weekday and a valid calendar date must agree. Never infer a
+  // year by blindly rolling an old screenshot forwards to the next one.
+  let date = null, timing = null, court = local.court;
+  if (local.date) {
+    const when = local.date + (local.start ? ', ' + local.start + (local.end ? ' - ' + local.end : '') : '');
+    try {
+      const parsed = parseReceipt(JSON.stringify({
+        confirmed: true, when, court: court ? 'Squash Court ' + court : null,
+      }), now);
+      if (readings.some(r => r.dayKey && r.dayKey !== parsed.dayKey)) return refuse('dates', UNREADABLE);
+      date = parsed.date;
+      timing = parsed.timing;
+    } catch (e) {
+      if (!(e instanceof ReadProblem)) throw e;
+      return refuse(e.code, e.userMessage || UNREADABLE);
+    }
+  }
+  // Keep a conflict blank. No AI outage can create a confirmed booking,
+  // publish proof or bypass a surviving negative reading.
+  if (readings.some(r => r.court && r.court !== court)) court = null;
+  if (timing && readings.some(r => r.timing && (r.timing.startsAt !== timing.startsAt
+      || r.timing.endsAt !== timing.endsAt))) timing = null;
+  const booking = court && timing ? { court, ...timing } : null;
+  const partial = booking ? null : { court, date, timing };
+  const review = (trace.fallback === 'quota' ? 'AI allowance reached. ' : '')
+    + 'I used the local reader. Check that ActiveSG shows a confirmed booking at Yio Chu Kang'
+    + (partial ? ' and fill in the missing details.' : ' before approving.');
+  const keep = booking && local.venue === 'Yio Chu Kang Squash Centre';
+  logImport({ ...trace, outcome: 'review', local: true, partial: !!partial });
+  return { booking, partial, jpeg: keep ? jpeg : null, details, review };
+}
+
 export async function bookingFromReceipt(env, attachment) {
-  if (!env.AI) throw new BookingParseError('Screenshot booking is unavailable. Type /book with the court, date and time.');
   let image, bytes;
   try {
     ({ image, bytes } = await downloadImage(env, attachment));
@@ -455,26 +504,34 @@ export async function bookingFromReceipt(env, attachment) {
     throw new BookingParseError('I couldn’t download the screenshot from Telegram. Please resend it as a photo.');
   }
   const details = {};
-  const jpeg = cropReceipt(bytes, details);
+  const jpeg = cropReceipt(bytes, details, readLocalLayout);
   const trace = { crop: !jpeg ? 'none' : details.hasPayment ? 'full' : 'booking' };
-  // Start both checks alongside the original reads. A timeout or malformed
-  // response must never be interpreted as agreement.
-  const independent = jpeg && details.hasPayment ? Promise.all([
-    independentRead(env.AI, details.slot, false).catch(() => null),
-    independentRead(env.AI, details.payment, true).catch(() => null),
+  const ai = env.AI;
+  if (!ai) trace.fallback = 'unconfigured';
+  else if (limited.get(ai) > Date.now()) trace.fallback = 'quota';
+
+  // Each request settles independently so an unavailable reader cannot
+  // erase a cancellation, an explicit refusal or a contradictory slot.
+  const noteFailure = error => {
+    const reason = failureKind(error);
+    if (reason === 'quota') {
+      limited.set(ai, (Math.floor(Date.now() / DAY) + 1) * DAY);
+      trace.fallback = 'quota';
+    } else trace.fallback ??= reason;
+    return null;
+  };
+  const independent = !trace.fallback && jpeg && details.hasPayment ? Promise.all([
+    independentRead(ai, details.slot, false).catch(() => null),
+    independentRead(ai, details.payment, true).catch(() => null),
   ]) : null;
-  let answers;
-  try {
-    // Each read sees only the image. Asking separately for visible status
-    // avoids treating a cancelled receipt as proof that a slot is active.
-    answers = await Promise.all([QUESTION, CROSS_CHECK, STATUS, SPORT].map(async question => {
-      const result = await readReceipt(env.AI, image, question);
-      return result?.result?.answer ?? result?.answer;
-    }));
-  } catch (error) {
-    logImport({ ...trace, outcome: 'ai-error', error: error?.name || 'Error' });
-    throw new BookingParseError('Screenshot recognition is unavailable right now. Resend it or type /book with the details.');
-  }
+  const answers = trace.fallback ? [] : await Promise.all([QUESTION, CROSS_CHECK, STATUS, SPORT].map(async question => {
+    try {
+      const result = await readReceipt(ai, image, question);
+      const answer = result?.result?.answer ?? result?.answer;
+      if (typeof answer !== 'string') return noteFailure(result?.errors?.[0] ?? result);
+      return answer;
+    } catch (error) { return noteFailure(error); }
+  }));
   const now = Date.now();
   trace.status = bookingStatus(answers[2]);
   trace.sport = sportOf(answers[3]);
@@ -500,9 +557,17 @@ export async function bookingFromReceipt(env, attachment) {
   });
   trace.reads = readings.map(r => r.problem?.code ?? r.code);
   const veto = readings.find(r => r.problem?.veto)?.problem;
-  if (veto || readings.every(r => r.problem)) {
+  if (veto) {
     logImport({ ...trace, outcome: 'rejected' });
-    throw new BookingParseError(veto?.userMessage || (veto ? NOT_CONFIRMED : UNREADABLE));
+    throw new BookingParseError(veto.userMessage || NOT_CONFIRMED);
+  }
+  if (trace.fallback || readings.every(r => r.problem?.code === 'json' || r.problem?.code === 'empty')) {
+    trace.fallback ??= 'unreadable';
+    return localReview(details, jpeg, trace, readings, now);
+  }
+  if (readings.every(r => r.problem)) {
+    logImport({ ...trace, outcome: 'rejected' });
+    throw new BookingParseError(UNREADABLE);
   }
   const [slot, payment] = independent ? await independent : [];
   const check = independentSlot(slot, now);

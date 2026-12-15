@@ -1440,7 +1440,7 @@ describe('Telegram commands', () => {
     vi.restoreAllMocks();
   });
 
-  it('registers every command plainly, so it can be deleted', async () => {
+  it('registers typed booking and debt commands privately in all applicable menus', async () => {
     const requests = [];
     vi.stubGlobal('fetch', vi.fn(async (url, init) => {
       requests.push({ url: String(url), body: JSON.parse(init.body) });
@@ -1469,12 +1469,9 @@ describe('Telegram commands', () => {
     expect(byScope.get('all_group_chats')).toEqual(['book', 'screenshots', 'courts', 'tab', 'help']);
     expect(byScope.get('all_chat_administrators'))
       .toEqual(['book', 'screenshots', 'courts', 'tab', 'help', 'cancel', 'debt']);
-    // An ephemeral command has no public copy the bot may delete, so it sat in
-    // the sender's chat for good. Registered plainly, it is cleared. /debt alone
-    // stays ephemeral: it names a player, an amount and a reason.
     for (const menu of menus) {
       for (const command of menu.body.commands) {
-        if (command.command === 'debt') expect(command.is_ephemeral).toBe(true);
+        if (['book', 'debt'].includes(command.command)) expect(command.is_ephemeral).toBe(true);
         else expect(command).not.toHaveProperty('is_ephemeral');
       }
     }

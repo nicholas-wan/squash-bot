@@ -61,6 +61,31 @@ booking, extra field, duplicate key or past start blocks import. If the
 phone bar obscures the heading, ask for a clearer screenshot. A heading
 scrolled offscreen can still allow a private review.
 
+**Cloudflare first, local fallback**
+
+If a primary request fails, including a quota refusal (4006 or 3036), the
+same Worker uses `src/receipt-local.js` to compare the Booking Details fields
+with a fixed vocabulary. This path never adds a booking automatically.
+Successful negative readings still block the import. A warm Worker remembers
+the affected AI binding until midnight UTC. A fresh runtime may see a
+refusal again before switching to the local reader. No paid retry or external
+OCR service is used. The generated label grids in `src/receipt-words.js`
+come from `bench/receipts/build-words.ps1`, using invented text only.
+
+Run `npm run eval:receipts:offline -- dev holdout real --quota --stress`
+to simulate the quota refusal. This mode uses only pixels and expected
+results and never loads saved model answers. It counts manual fields and
+rejections separately and fails on wrong suggestions or unsafe approvals.
+
+With one configured group, a member can DM the bot a screenshot or a typed
+`/book`. Each request and button checks live group membership. Drafts belong
+to the private chat and include the original destination group. Only Add
+writes a booking to that group and updates its board. To update just the
+existing booking command after deploying, use the authenticated
+`POST /setup?commands=book` route. It marks the command as ephemeral and
+verifies the default, group and admin menus without changing the webhook.
+Photos are private only when sent in a direct chat.
+
 **Local image checks**
 
 The layout detector ignores edge scrollbars. If no layout is found, a

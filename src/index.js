@@ -63,7 +63,7 @@ function helpHtml(env, chatId) {
     'Courts run <b>7am to 10pm</b>, so 9pm is the last slot.\n' +
     'No end time means one hour. If anything is missing or ambiguous, ' +
     'SquashBot asks with buttons and saves only after confirmation.\n\n' +
-    'Caption an ActiveSG screenshot <code>/book</code> or <code>/book @alice +1</code> to add it directly.\n\n' +
+    'For privacy, send ActiveSG screenshots directly to the bot. Group photos can notify everyone before deletion.\n\n' +
     `Every court holds <b>${defaultCapacity(env)} players</b> by default — tap ` +
     `${boardButtonName(env, chatId)} on the pinned board to join or leave. Group admins can open extra ` +
     'slots from <b>Manage bookings</b>.\n' +
@@ -1142,11 +1142,14 @@ async function noticeSighting(env, update) {
   }
 }
 
-async function bookReceipt(env, msg, attachment, captionArgs, identities) {
+async function bookReceipt(env, msg, attachment, captionArgs, identities, directGroupId = null) {
   // Start removal before recognition, even when AI or the identity read fails.
-  const removal = isPublicMessage(msg) && clearSentMessage(env, msg, 'booking screenshot');
+  const removal = !directGroupId && isPublicMessage(msg) && clearSentMessage(env, msg, 'booking screenshot');
+  const warn = text => directGroupId
+    ? sendMessage(env, msg.chat.id, text, { silent: true })
+    : sendCommandNote(env, msg, text);
   try {
-    await settleIdentities(env, msg.chat, msg.from, identities);
+    if (!directGroupId) await settleIdentities(env, msg.chat, msg.from, identities);
     // Keep offsets relative to Telegram's original caption, even when the
     // owner omitted /book or the command included the bot's username.
     const args = attachment.command ? captionArgs : (msg.caption || '').trim();
@@ -1156,8 +1159,9 @@ async function bookReceipt(env, msg, attachment, captionArgs, identities) {
       throw new BookingParseError('Use player tags and at most one guest, for example /book @alice +1.');
     }
     const { booking, partial, jpeg, details: crop, review } = await bookingFromReceipt(env, attachment);
-    if (review) {
-      await reviewReceipt(env, msg, booking, companions, review, jpeg, partial);
+    if (review || directGroupId) {
+      await reviewReceipt(env, msg, booking, companions, review || 'Confirm before adding to the group board.',
+        jpeg, partial, directGroupId);
       return;
     }
     await addBooking(env, msg.chat.id, booking, msg.from, 'ActiveSG screenshot', {
@@ -1167,12 +1171,11 @@ async function bookReceipt(env, msg, attachment, captionArgs, identities) {
     });
   } catch (error) {
     if (error instanceof BookingConflictError) {
-      await sendCommandNote(env, msg, 'That court and time overlap a booking already on the board.');
+      await warn('That court and time overlap a booking already on the board.');
     } else if (error instanceof RosterCapacityError) {
-      await sendCommandNote(env, msg,
-        '⚠️ No booking added. The players and guest exceed the court capacity. Resend with fewer players.');
+      await warn('⚠️ No booking added. The players and guest exceed the court capacity. Resend with fewer players.');
     } else if (error instanceof BookingParseError) {
-      await sendCommandNote(env, msg, '⚠️ No booking added. ' + escapeHtml(error.message));
+      await warn('⚠️ No booking added. ' + escapeHtml(error.message));
     } else {
       throw error;
     }
@@ -1181,8 +1184,52 @@ async function bookReceipt(env, msg, attachment, captionArgs, identities) {
   }
 }
 
+// A DM is only a transport for booking. It never joins ALLOWED_CHATS and
+// can never run board, admin or ledger commands. Check actual membership
+// every time (including for the configured owner and the final Add tap).
+async function directBooking(env, msg, callback) {
+  const from = callback?.from ?? msg.from;
+  if (!from?.id || from.is_bot || msg.chat.id !== from.id || msg.sender_chat) return;
+  const tell = text => callback
+    ? answerCallback(env, callback.id, text, true)
+    : sendMessage(env, from.id, text, { silent: true });
+  if (callback && !/^bw:\d+:/.test(callback.data || '')) return;
+  const groups = allowedChats(env);
+  if (groups.length !== 1 || groups[0] >= 0) {
+    return tell('Private booking needs one configured group.');
+  }
+  const group = groups[0];
+  try {
+    const membership = await telegram(env, 'getChatMember', { chat_id: group, user_id: from.id }, { timeoutMs: 4000 });
+    const member = membership.result;
+    if (!membership.ok || !(member && (['creator', 'administrator', 'member'].includes(member.status)
+        || (member.status === 'restricted' && member.is_member === true)))) {
+      return tell('I could not verify your group membership. Nothing was added.');
+    }
+    if (callback) return await handleBookingCallback(env, callback, group);
+    if (msg.reply_to_message && msg.text && await handleBookingReply(env, msg, group)) return;
+    const text = (msg.text ?? msg.caption ?? '').trim();
+    const upload = receiptAttachment(msg, env, true);
+    const command = text.match(/^\/book(?:@(\w+))?(?:[,.!:;]?\s+|$)([\s\S]*)$/i);
+    if (command?.[1] && (await botUsername(env)) !== command[1].toLowerCase()) return;
+    if (!command && (!upload || text.startsWith('/'))) {
+      return tell('Send an ActiveSG screenshot here, or type <code>/book tomorrow c4 9pm</code>. ' +
+        'I’ll show you a private form. Only a confirmed booking goes on the group board.');
+    }
+    await rememberSender(env, { id: group }, from);
+    const args = (command?.[2] ?? text).trim();
+    if (upload) return await bookReceipt(env, msg, upload, args, null, group);
+    return await beginBooking(env, msg, args, { forceIntent: true, directGroupId: group });
+  } catch (error) {
+    console.log('Private booking request failed');
+    return tell('I couldn’t finish that request. Check the board before trying again.');
+  }
+}
+
 async function dispatchUpdate(env, update, identities = null) {
   const callback = update.callback_query;
+  const source = callback?.message ?? update.message;
+  if (source?.chat?.type === 'private') return directBooking(env, source, callback);
   if (callback && callback.message) {
     if (!chatAllowed(env, callback.message.chat)) return;
     try {
@@ -1310,11 +1357,8 @@ async function dispatchUpdate(env, update, identities = null) {
         'Try /book, /courts, /tab, /cancel, or /help.');
       return;
     }
-    // Commands are registered plainly (see /setup), so each arrives as a
-    // group message and is cleared here. Only a public copy can be: a client
-    // still holding the old ephemeral menu delivers one already private to its
-    // sender, which the bot cannot remove — deleteEphemeralMessage reaches
-    // only the bot's own messages — and so leaves alone.
+    // /book and /debt are registered as ephemeral, but old clients and
+    // photos can still arrive publicly. Delete only actual public messages.
     // clearSentMessage reports Telegram failures itself and resolves, so it is
     // safe to start here and await alongside the command's useful work.
     // /book is cleared once its form has opened or failed to, so a failure
@@ -1526,6 +1570,27 @@ const WEBHOOK_ANSWER_WAIT_MS = 2000;
 // 500. Five minutes of missed every-minute ticks is an outage, not a blip.
 const HEARTBEAT_STALE_S = 5 * 60;
 
+// Update just the booking command in existing menus without touching the
+// webhook, profile, messages or other command settings. Verify Telegram's copy.
+async function makeBookPrivate(env) {
+  const scopes = [{}, { scope: { type: 'all_group_chats' } }, { scope: { type: 'all_chat_administrators' } }];
+  const results = await Promise.all(scopes.map(async scope => {
+    const current = await telegram(env, 'getMyCommands', scope);
+    if (!current.ok || !Array.isArray(current.result)) return false;
+    const book = current.result.find(item => item.command === 'book');
+    if (!book) return false;
+    if (book.is_ephemeral) return true;
+    const commands = current.result.map(item => item === book ? { ...item, is_ephemeral: true } : item);
+    const saved = await telegram(env, 'setMyCommands', { ...scope, commands });
+    if (!saved.ok) return false;
+    const check = await telegram(env, 'getMyCommands', scope);
+    return check.ok && Array.isArray(check.result) &&
+      check.result.some(item => item.command === 'book' && item.is_ephemeral === true);
+  }));
+  return Response.json({ default: results[0], group: results[1], admin: results[2] },
+    { status: results.every(Boolean) ? 200 : 502 });
+}
+
 function adminAuthorized(request, env) {
   if (!env.ADMIN_SECRET) return false;
   return request.headers.get('Authorization') === `Bearer ${env.ADMIN_SECRET}`
@@ -1636,6 +1701,7 @@ export default {
       if (!env.BOT_TOKEN || !env.WEBHOOK_SECRET) {
         return new Response('BOT_TOKEN and WEBHOOK_SECRET must be configured first.', { status: 500 });
       }
+      if (url.searchParams.get('commands') === 'book') return makeBookPrivate(env);
       const webhook = await telegram(env, 'setWebhook', {
         url: `${url.origin}/webhook`, secret_token: env.WEBHOOK_SECRET,
         // chat_member tells the bot when somebody leaves, is kicked, or
@@ -1643,23 +1709,15 @@ export default {
         // Telegram only sends it when asked for by name.
         allowed_updates: ['message', 'callback_query', 'chat_member'],
       });
-      // Deliberately not is_ephemeral. An ephemeral command arrives with no
-      // public copy and no id the bot may delete — deleteEphemeralMessage only
-      // reaches the bot's own messages — so it sat in the sender's chat for
-      // good. Registered plainly, a command is an ordinary group message that
-      // is deleted the moment it is handled (/book once its form is
-      // confirmed). The cost: the group sees it, and may be notified, until
-      // then. Replies stay private either way — that comes from
-      // receiver_user_id on the send, not from how the command was registered.
-      // /debt alone stays ephemeral: it names a player, an amount and a reason,
-      // which the group must never see or be notified of, even for a moment.
+      // Typed /book and /debt should never generate a public notification.
+      // Captions on photos can still be public. Send those to the bot in a DM.
       // The menu is scoped: members see the everyday commands, group admins
       // additionally see /cancel — parameterised and rarely theirs to run, so
       // it only earns menu space for the people managing bookings. Typing a
       // command still works for anyone the handler allows; scope only changes
       // the menu.
       const memberCommands = [
-        { command: 'book', description: 'Add a court booking' },
+        { command: 'book', description: 'Add a court booking', is_ephemeral: true },
         { command: 'screenshots', description: 'Find and view booking screenshots' },
         { command: 'courts', description: 'Show or refresh the pinned court board' },
         { command: 'tab', description: 'Show or refresh the pinned money tab' },

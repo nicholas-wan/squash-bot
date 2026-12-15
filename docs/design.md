@@ -253,34 +253,21 @@ at most one reminder per court is up at a time. Everything else it sends — for
 receipts, errors, and every reply to a command — is ephemeral: only the
 recipient and the bot see them.
 
-What you send is a different matter. Commands other than `/debt` are registered
-without `is_ephemeral`, so a command, like a booking typed as ordinary text, is
-a real group message: delivered, and possibly notified, before the bot is told
-it exists, and deleted once it is handled — which needs the **Delete Messages**
-admin right. A delete that fails for now is retried by the sweep. Until 21 Nov
-2026 commands were ephemeral: never public, but never clearable either — a bot
-may only delete its own ephemeral messages — so each one stayed in the sender's
-chat for good. A client still holding that old menu sends ephemeral commands for
-a while; they are answered and left where they are. `/debt` keeps that trade on
-purpose: it names a player, an amount and a reason, so it stays out of the group
-and remains in the admin's own chat. Every other command goes at once. A typed
-booking and a `/book` with details go as soon as the private form opens: the
-form quotes what was typed ("From: …"), so it can still be checked against the
-wording. Until 26 Nov 2026 they stayed in the group until the form was
-confirmed, as with a `/chore` in nag-bot. A form that fails to open clears it
-at once and hands the wording back, and without the right the bot says so
-privately rather than failing quietly. That delete is why free text is only read as a booking from group
-admins: the intent gate is loose on purpose, and applied to everyone it cleared
-ordinary chat out of the group for looking like a court. Anybody else's
-booking-shaped message is ignored where it stands — no form, nothing removed —
-so members book with `/book`. Whether a
-message reads as a booking is decided once, on the text with its @handles and
-`+1` taken out, so the delete and the form never disagree: an admin's "+1 for
-squash" stays where it is. A booking form Telegram would only deliver as a
-group message is deleted, and the booker is asked to try again. The booker
-gets a private receipt with **OK** and **🗑 Cancel booking** either way — the
-receipt is the one message every booker has, so it is where they cancel from;
-cancelling asks to confirm first. The separate availability
+Typed `/book` and `/debt` are registered as ephemeral commands. A client
+with an older menu can still send them publicly. Group photos with a caption
+can also notify people before deletion. Use the bot's direct chat for
+private uploads. When exactly one group is configured, its members can
+complete a booking entirely in the DM. Membership is checked again for each
+action and the group receives a board update only after confirmation.
+
+Other commands and ordinary typed bookings are public until removed. The
+bot needs the **Delete Messages** right to clean up group messages. Only
+admins can start a booking with ordinary group text. Other members use
+`/book`. The private form quotes the booking so the sender can check it.
+An ordinary message like “+1 for squash” stays where it is. A form Telegram
+delivers publicly is removed. Group bookings get a private receipt with
+**OK** and **🗑 Cancel booking**. A direct chat keeps its confirmation in
+the same conversation. The separate availability
 announcement shows the court, time, free slots and who is on it already, so
 "should I join" is answerable from the message; it does not name the booker.
 

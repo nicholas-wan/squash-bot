@@ -136,14 +136,14 @@ function bounds(pixels, width, height, threshold = 166) {
       break;
     }
     hits.push({ left: Math.max(0, what.left - pad), right: Math.min(width, right + pad), sections, pad, hasName: Boolean(hasName),
-      unit, when, court,
+      unit, what, where, when, court, above: rows.slice(Math.max(0, i - 8), i),
       slot: [Math.max(what.end + 1, where.start - pad), Math.min(rows[j + 2]?.start ?? height, court.end + pad)],
       slotRight: Math.min(width, Math.max(where.right, when.right, court.right) + pad), payment });
   }
   // Resizing and blur can wash out the grey address and court. Retry only a
   // missing layout. Never turn two candidates into a single booking. On this
   // pass keep just the booking, so it cannot enable automatic import.
-  if (!hits.length && threshold === 166) return bounds(pixels, width, height, 216);
+  if (!hits.length && threshold < 216) return bounds(pixels, width, height, threshold === 166 ? 190 : 216);
   return hits.length === 1 ? hits[0] : null;
 }
 
@@ -159,7 +159,7 @@ function strip(pixels, width, left, right, [top, bottom]) {
   try { return crop.get_bytes_jpeg(95); } finally { crop.free(); }
 }
 
-export function cropReceipt(bytes, details = {}) {
+export function cropReceipt(bytes, details = {}, readLayout = null) {
   let source, clipped;
   try {
     const [width, height] = dimensions(bytes);
@@ -193,6 +193,7 @@ export function cropReceipt(bytes, details = {}) {
     details.hasName = box.hasName;
     details.hasPayment = sections.length === 2;
     details.hints = receiptHints(pixels, width, height, box);
+    if (readLayout) details.local = readLayout(pixels, width, height, box, details.hints);
     return jpeg;
   } catch {
     return null;

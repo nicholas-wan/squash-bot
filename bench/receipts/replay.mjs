@@ -11,7 +11,8 @@ import { degrade } from './generate.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), 'out');
 const args = process.argv.slice(2);
-const sets = args.filter(a => a !== '--stress');
+const quota = args.includes('--quota');
+const sets = args.filter(a => !['--stress', '--quota'].includes(a));
 if (!sets.length) sets.push('dev', 'holdout');
 const variants = {
   original: null,
@@ -38,13 +39,14 @@ globalThis.fetch = async url => {
 console.log = () => {};
 
 async function replay(c, record) {
-  if (!record || record.case.now !== c.now || record.case.file !== c.file
-      || JSON.stringify(record.case.expect) !== JSON.stringify(c.expect)) {
+  if (!quota && (!record || record.case.now !== c.now || record.case.file !== c.file
+      || JSON.stringify(record.case.expect) !== JSON.stringify(c.expect))) {
     throw new Error('Dataset does not match saved run for ' + c.id);
   }
   let missing = false;
   const AI = {
     async run(id, input) {
+      if (quota) throw new Error('4006: daily free allocation exhausted');
       const text = input.question ?? input.messages[0].content[0].text;
       const saved = record.answers.find(a => id.endsWith('/' + a.model) && a.prompt === text.slice(0, 30));
       if (!saved?.answer) {
@@ -72,23 +74,23 @@ try {
     if (!/^[a-z0-9_-]+$/i.test(set)) throw new Error('Invalid dataset name');
     const dir = join(root, set);
     const file = readdirSync(dir).filter(f => /^results-.*\.json$/.test(f)).sort().at(-1);
-    if (!file) throw new Error('No saved responses for ' + set);
+    if (!quota && !file) throw new Error('No saved responses for ' + set);
     const cases = read(join(dir, 'cases.json'));
-    const records = read(join(dir, file));
-    log('Offline', set, file);
+    const records = quota ? [] : read(join(dir, file));
+    log('Offline', set, quota ? 'simulated 4006, pixels only' : file);
     for (const [label, preset] of Object.entries(variants)) {
       const counts = {};
       for (const c of cases) {
         Date.now = () => c.now;
         const bytes = readFileSync(join(dir, c.file));
         image = preset ? degrade(bytes, preset) : bytes;
-        const saved = records.filter(r => r.id === c.id);
+        const saved = quota ? [null] : records.filter(r => r.id === c.id);
         if (!saved.length) throw new Error('No saved case for ' + c.id);
         for (const record of saved) {
           const result = await replay(c, record);
           counts[result] = (counts[result] ?? 0) + 1;
           if (CRITICAL.has(result) || result === 'missed' || result === 'partial') log(label, c.id, result);
-          if (CRITICAL.has(result) || (!preset && (result === 'missed' || result === 'partial'))) process.exitCode = 1;
+          if (CRITICAL.has(result) || (!preset && (result === 'missed' || (!quota && result === 'partial')))) process.exitCode = 1;
         }
       }
       log(label, counts);

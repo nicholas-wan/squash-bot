@@ -212,7 +212,7 @@ function wizardView(id, payload, now, tz) {
       [{ text: '🕐 Change time', callback_data: `bw:${id}:x:t` }],
     ];
     // Attribution and the free flag. Same Admin: label as every gated button.
-    if (!editing && !payload.receiptReview) {
+    if (!editing && !payload.receiptReview && !payload.directGroupId) {
       const setting = [
         payload.booker && `booked by ${payload.booker.name}`,
         payload.free && (payload.booker ? '🆓 free' : '🆓 free court'),
@@ -258,7 +258,8 @@ const okForSource = (messageId) => ({ inline_keyboard: [[{
 async function startWizard(env, msg, text, payload, callbackQueryId, bookingId = null,
   sourceMessageId = null, reviewPhoto = null) {
   const now = Date.now();
-  const tz = await getTimezone(env, msg.chat.id);
+  const direct = Boolean(payload.directGroupId);
+  const tz = await getTimezone(env, payload.directGroupId ?? msg.chat.id);
   // A replaced draft used to leave its form behind: the row went, the message
   // stayed, and every tap on it answered "expired" forever. The old form is
   // read before the row is cleared so it can be taken down with it.
@@ -310,7 +311,7 @@ async function startWizard(env, msg, text, payload, callbackQueryId, bookingId =
   const view = wizardView(id, payload, now, tz);
   const sent = await sendMessage(env, msg.chat.id, view.html, {
     replyMarkup: view.replyMarkup,
-    receiverUserId: msg.from.id,
+    receiverUserId: direct ? null : msg.from.id,
     callbackQueryId,
   });
   if (!sent.ok) {
@@ -322,7 +323,7 @@ async function startWizard(env, msg, text, payload, callbackQueryId, bookingId =
   // in front of the whole group. Same rule as every other private message:
   // the public copy goes, and the person is told, while they are still there
   // to try again.
-  if (!sent.result.ephemeral_message_id && sent.result.message_id) {
+  if (!direct && !sent.result.ephemeral_message_id && sent.result.message_id) {
     await Promise.all([
       removePublicCopy(env, msg.chat.id, sent.result.message_id),
       env.DB.prepare('DELETE FROM booking_drafts WHERE id = ?').bind(id).run(),
@@ -345,7 +346,7 @@ async function startWizard(env, msg, text, payload, callbackQueryId, bookingId =
       (chat_id, receiver_user_id, message_id, is_ephemeral, delete_after, created_at)
      VALUES (?, ?, ?, ?, ?, ?)`
   ).bind(msg.chat.id, receiver, id, ephemeral ? 1 : 0, payload.receiptReview?.expiresAt ?? now + DRAFT_LIFETIME_MS, now);
-  const sweeps = [sweep(messageId, ephemeralId, ephemeralId ? msg.from.id : null)];
+  const sweeps = [sweep(messageId, ephemeralId, ephemeralId || direct ? msg.from.id : null)];
   // The typed booking, kept until Confirm (dismissKeptSource).
   if (sourceMessageId) sweeps.push(sweep(sourceMessageId, false, msg.from.id));
   if (typeof env.DB.batch === 'function') await env.DB.batch(sweeps);
@@ -354,7 +355,7 @@ async function startWizard(env, msg, text, payload, callbackQueryId, bookingId =
 }
 
 async function saveAndRender(env, row, payload, now = Date.now()) {
-  const tz = await getTimezone(env, row.chat_id);
+  const tz = await getTimezone(env, payload.directGroupId ?? row.chat_id);
   const view = wizardView(row.id, payload, now, tz);
   await env.DB.prepare(
     'UPDATE booking_drafts SET payload = ?, pending_field = NULL, reply_prompt_message_id = NULL WHERE id = ?'
@@ -395,15 +396,16 @@ export function bookingIntent(text, msg) {
 }
 
 export async function beginBooking(env, msg, text, {
-  forceIntent = false, callbackQueryId = null, sourceMessageId = null,
+  forceIntent = false, callbackQueryId = null, sourceMessageId = null, directGroupId = null,
 } = {}) {
   if (!forceIntent && !bookingIntent(text, msg)) return false;
   const now = Date.now();
-  const tz = await getTimezone(env, msg.chat.id);
+  const tz = await getTimezone(env, directGroupId ?? msg.chat.id);
   const { details, companions } = parseBookingCompanions(text, msg);
   // The intent is settled above, so the parser is not asked again.
   const payload = analyzeBooking(details, now, tz, { forceIntent: true });
   if (!payload) return false;
+  if (directGroupId) payload.directGroupId = directGroupId;
   payload.companions = companions;
   payload.sourceText = text;
   payload.operation = 'add';
@@ -412,8 +414,8 @@ export async function beginBooking(env, msg, text, {
   return startWizard(env, msg, text, payload, callbackQueryId, null, sourceMessageId);
 }
 
-export async function reviewReceipt(env, msg, booking, companions, reason, jpeg, partial = null) {
-  const tz = await getTimezone(env, msg.chat.id);
+export async function reviewReceipt(env, msg, booking, companions, reason, jpeg, partial = null, directGroupId = null) {
+  const tz = await getTimezone(env, directGroupId ?? msg.chat.id);
   // Incomplete readings use the ordinary field picker. No Add button until
   // all fields are set, and no photo attached to a manually completed slot.
   const timing = booking ?? partial.timing;
@@ -421,7 +423,7 @@ export async function reviewReceipt(env, msg, booking, companions, reason, jpeg,
   const end = timing && localParts(timing.endsAt, tz);
   const expiresAt = Math.min(timing?.startsAt ?? partial?.deadline ?? Infinity, Date.now() + REVIEW_LIFETIME_MS);
   const payload = {
-    operation: 'add', bookingId: null, sourceText: 'ActiveSG screenshot (manual review)',
+    operation: 'add', bookingId: null, sourceText: 'ActiveSG screenshot (manual review)', directGroupId,
     date: partial ? partial.date : { y: start.y, mo: start.mo, d: start.d },
     court: partial ? partial.court : booking.court,
     start: start && { h: start.h, mi: start.mi }, end: end && { h: end.h, mi: end.mi },
@@ -465,6 +467,7 @@ export async function beginEditBooking(env, callback, bookingId, field) {
 }
 
 async function requestTypedField(env, row, field, callbackId) {
+  const direct = row.chat_id === row.user_id && row.chat_id > 0;
   const labels = {
     date: ['date', '13 Aug, tomorrow, or Friday'],
     court: ['court', '4 or Court A'],
@@ -480,8 +483,8 @@ async function requestTypedField(env, row, field, callbackId) {
         input_field_placeholder: field === 'booker' ? 'Type their name' : `Type the ${name}`,
         selective: false,
       },
-      receiverUserId: row.user_id,
-      callbackQueryId: callbackId,
+      receiverUserId: direct ? null : row.user_id,
+      callbackQueryId: direct ? null : callbackId,
     }
   );
   // A prompt that came back public is taken down: cleanup for a private form
@@ -503,7 +506,7 @@ async function expireReview(env, row, payload) {
   return true;
 }
 
-export async function handleBookingCallback(env, callback) {
+export async function handleBookingCallback(env, callback, directGroupId = null) {
   const match = String(callback.data || '')
     .match(/^bw:(\d+):([dctuynxob])(?::([dctbfk]|me|\d+))?$/);
   if (!match || !callback.message) return false;
@@ -523,11 +526,16 @@ export async function handleBookingCallback(env, callback) {
   }
 
   const payload = JSON.parse(row.payload);
+  if ((payload.directGroupId ?? null) !== directGroupId || (directGroupId &&
+      (payload.operation !== 'add' || row.wizard_message_id !== callback.message.message_id))) {
+    await answerCallback(env, callback.id, 'Open a new booking form in this chat.', true);
+    return true;
+  }
   if (await expireReview(env, row, payload)) {
     await answerCallback(env, callback.id, 'Review expired. Resend the ActiveSG screenshot.', true);
     return true;
   }
-  if (payload.receiptReview && (action === 'o' || action === 'b' || (action === 'x' && value === 'b'))) {
+  if ((payload.receiptReview || directGroupId) && (action === 'o' || action === 'b' || (action === 'x' && value === 'b'))) {
     await answerCallback(env, callback.id, 'This action is unavailable for screenshot reviews.', true);
     return true;
   }
@@ -541,7 +549,7 @@ export async function handleBookingCallback(env, callback) {
       );
     } else {
       await editMessage(env, chatId, row.wizard_message_id,
-        '✕ <i>Booking cancelled.</i>', okForSource(row.source_message_id));
+        '✕ <i>Booking cancelled.</i>', directGroupId ? { inline_keyboard: [] } : okForSource(row.source_message_id));
     }
     await answerCallback(env, callback.id);
     return true;
@@ -645,7 +653,8 @@ export async function handleBookingCallback(env, callback) {
     return true;
   }
   if (action === 'y' || action === 'o') {
-    const tz = await getTimezone(env, chatId);
+    const target = directGroupId ?? chatId;
+    const tz = await getTimezone(env, target);
     let booking;
     try {
       booking = bookingFromDraft(payload, Date.now(), tz);
@@ -688,11 +697,11 @@ export async function handleBookingCallback(env, callback) {
         const keepPhoto = crop && !payload.booker && review.court === booking.court
           && review.startsAt === booking.startsAt && review.endsAt === booking.endsAt;
         saved = await addBooking(
-          env, chatId, booking, callback.from, payload.sourceText || null,
+          env, target, booking, callback.from, payload.sourceText || null,
           // Telegram needs the tap to deliver a private message to someone it
           // has no other recent contact with.
           {
-            allowConflict: action === 'o', callbackQueryId: callback.id,
+            allowConflict: action === 'o', callbackQueryId: directGroupId ? null : callback.id, receipt: !directGroupId,
             bookedFor: payload.booker || null,
             free: Boolean(payload.free),
             companions: payload.companions,
@@ -704,7 +713,7 @@ export async function handleBookingCallback(env, callback) {
       }
     } catch (error) {
       if (error instanceof BookingConflictError) {
-        if (payload.receiptReview) {
+        if (payload.receiptReview || directGroupId) {
           await env.DB.prepare('UPDATE booking_drafts SET pending_field = NULL WHERE id = ?').bind(id).run();
           await answerCallback(env, callback.id, 'That court and time already overlap a booking. Check the schedule.', true);
           return true;
@@ -758,7 +767,11 @@ export async function handleBookingCallback(env, callback) {
     try {
       await Promise.all([
         answerCallback(env, callback.id, editing ? '✅ Booking updated' : '✅ Booking added'),
-        row.wizard_ephemeral
+        directGroupId
+          ? editMessage(env, chatId, row.wizard_message_id, '✅ <b>Added to the group board</b>\n' +
+            escapeHtml(dateLabel(payload.date, tz) + ' · Court ' + payload.court + ' · ' + timeLabel(payload)),
+            { inline_keyboard: [] })
+          : row.wizard_ephemeral
           ? deleteEphemeralMessage(env, chatId, row.user_id, row.wizard_message_id)
           : deleteMessage(env, chatId, row.wizard_message_id),
         dismissKeptSource(env, chatId, row.user_id, row.source_message_id),
@@ -809,7 +822,7 @@ async function applyTypedBooker(env, row, payload, msg, replyId) {
   return true;
 }
 
-export async function handleBookingReply(env, msg) {
+export async function handleBookingReply(env, msg, directGroupId = null) {
   const replyId = msg.reply_to_message
     && (msg.reply_to_message.ephemeral_message_id || msg.reply_to_message.message_id);
   if (!replyId || !msg.from) return false;
@@ -820,12 +833,13 @@ export async function handleBookingReply(env, msg) {
   if (!row || !row.pending_field) return false;
 
   const payload = JSON.parse(row.payload);
+  if ((payload.directGroupId ?? null) !== directGroupId || (directGroupId && payload.operation !== 'add')) return false;
   if (await expireReview(env, row, payload)) {
     await clearReplyPrompt(env, row, msg, replyId);
     return true;
   }
   if (row.pending_field === 'booker') return applyTypedBooker(env, row, payload, msg, replyId);
-  const tz = await getTimezone(env, msg.chat.id);
+  const tz = await getTimezone(env, directGroupId ?? msg.chat.id);
   const parsed = parseField(row.pending_field, msg.text, Date.now(), tz);
   applyParsedField(payload, row.pending_field, parsed);
   if (payload.operation === 'edit') {
@@ -842,7 +856,7 @@ export async function handleBookingReply(env, msg) {
           input_field_placeholder: `Type the ${field}`,
           selective: false,
         },
-        receiverUserId: msg.from.id,
+        receiverUserId: directGroupId ? null : msg.from.id,
         replyToEphemeral: msg.ephemeral_message_id || null,
       }
     );

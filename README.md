@@ -186,12 +186,17 @@ tmr c4 2100
 No end time means one hour. The bot replies privately with a form to confirm,
 then updates the pinned board.
 
-To import an existing ActiveSG squash booking, attach its screenshot (photo,
-JPEG or PNG) in the group and use `/book` as the caption. The bot reads the
-court, date and time. When all checks agree it updates the board and sends a
-private receipt with **View screenshot** and **Cancel booking**. A screenshot
-with only a start time uses a one-hour slot. If the details are unreadable or
-the slot overlaps an existing booking, the bot replies privately.
+**For private screenshots, open a direct chat with the bot.** Send one
+ActiveSG screenshot as a photo, JPEG or PNG. No caption is needed. You can
+also type `/book` with the details there. With a single configured group the
+bot verifies membership, shows a private form and checks membership again
+when you tap **Add booking**. Until you confirm, nothing goes to the board.
+The original upload remains in your direct chat.
+
+Typed `/book` is registered as an ephemeral command in groups. Group photos,
+captions and commands sent from stale menus can still notify everyone before
+the bot deletes them. In-group screenshot imports retain the existing
+automatic path for fully verified bookings.
 
 **Automatic import for the owner.** In allowed groups the bot requests
 immediate deletion of every photo or image file from the account set in
@@ -216,8 +221,10 @@ the group's photos. Tap **OK** to dismiss your copy. In the viewer, tap the
 image to zoom in on that spot and **Done** to close it. The viewer clears
 the image when hidden and rechecks access every minute while it stays open.
 
-Screenshot import uses the `AI` binding from `wrangler.example.toml`.
-The Worker sends the image to Workers AI for recognition. Include the confirmed
+Screenshot import first uses the `AI` binding from `wrangler.example.toml`.
+If recognition is unavailable, a small image reader in the same Worker checks
+the printed fields without additional AI calls. This always requires review.
+No separate PC or Python server is needed. Include the confirmed
 status, booking details, name and payment receipt. For supported layouts the bot
 saves a JPEG crop in D1 with court details and, where detected, the name and
 payment section. It skips intervening ID and phone rows. Access ends at court end.

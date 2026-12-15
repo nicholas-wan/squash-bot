@@ -17,7 +17,7 @@ const masks = [
   [30,51, 1, 1,15,57,33,33,51,29], // a
 ].map(rows => rows.flatMap(row => Array.from({ length: 6 }, (_, i) => (row >> (5 - i)) & 1)));
 
-function words(row, scale, pixel, contrast) {
+export function words(row, scale, pixel, contrast) {
   const top = row.start - Math.round(3 * scale);
   const bottom = row.end + Math.round(3 * scale);
   const threshold = pixel(row.left, top) - contrast;
