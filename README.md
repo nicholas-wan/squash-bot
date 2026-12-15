@@ -224,19 +224,27 @@ payment section. It skips intervening ID and phone rows. Access ends at court en
 Maintenance deletes expired crops and requests removal of private copies.
 Cancelling or changing a court or time also clears the crop.
 
-Automatic imports require two matching full-image reads, an active status,
-a separate model reading the venue, court and slot, and a matching squash
+Automatic imports require two matching full-image reads whose weekday fits
+the date, the **Booking confirmed** heading, squash on the What line, a
+separate model reading the venue, court and slot, and a matching squash
 date and start time from the payment item. The automatic path is limited
 to Yio Chu Kang Squash Centre courts 1–5, the next 14 days and at most
 two hours. A start without an end means one hour. The receipt check does
 not check the amount paid, verify a live reservation or reserve a court.
 
-Disagreement between valid readings, missing payment details or a failed
-independent check opens a private form. Check ActiveSG before approving.
-The review expires after 30 minutes or at play, whichever comes first.
-Only the latest unfinished form per sender per chat remains active.
-Corrections drop the old proof. Unreadable, cancelled and ambiguous
-primary readings are rejected. Resend a clear image or enter `/book`.
+Anything short of that opens a private form instead: only one usable
+reading, readings that disagree, no weekday, the heading or the payment
+receipt scrolled out of view, an unusual date or length, or a failed
+independent check. A phone screenshot rarely shows both the heading and the
+whole payment receipt, so most imports land here. Check ActiveSG before
+approving. The review expires after 30 minutes or at play, whichever comes
+first. Only the latest unfinished form per sender per chat remains active.
+Corrections drop the old proof.
+
+The bot refuses, with no form, a status that reads cancelled, pending,
+failed or refunded, a sport other than squash, a reading that says the
+booking is not confirmed, a time that has passed, and an image where
+nothing usable was read. Resend a clear image or enter `/book`.
 
 | Command | Who | What it does |
 |---|---|---|

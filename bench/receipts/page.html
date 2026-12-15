@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<!--
+  A synthetic ActiveSG booking confirmation, for the screenshot-import eval
+  only (bench/receipts/generate.mjs). Every name, number and receipt id is
+  invented. Lines sit at the spacing measured from a real phone screenshot,
+  so src/receipt-crop.js finds the Booking Details and payment blocks: one CSS
+  pixel is one of its layout units. Content comes from the query string.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Booking</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: #fff; color: #1b1b1b; font-family: var(--font, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif); }
+  body { padding: 64px 0 110px; }
+  .hero { text-align: center; padding: 8px 24px 22px; }
+  .tick { width: 58px; height: 58px; border-radius: 50%; margin: 0 auto 14px; display: grid; place-items: center;
+    color: #fff; font-size: 32px; font-weight: 700; }
+  .tick.ok { background: #1f9d55; } .tick.bad { background: #d64545; } .tick.wait { background: #e0a100; }
+  h1 { font-size: 23px; font-weight: 700; margin-bottom: 8px; }
+  .sub { font-size: 14px; color: #6b6b6b; line-height: 20px; }
+  .card { margin: 0 16px 20px; border: 1px solid #e4e4e4; border-radius: 9px; padding: 22px 18px; position: relative; }
+  .cancel { display: flex; justify-content: space-between; align-items: center; font-size: 16px; padding: 18px 18px; }
+  .badge { background: linear-gradient(90deg, #ff6a3d, #f2304f); color: #fff; font-size: 11px; font-weight: 700;
+    border-radius: 12px; padding: 4px 9px; }
+  .ln { position: absolute; left: 18px; right: 18px; line-height: 1; white-space: nowrap; display: flex; }
+  .heading { align-items: center; font-size: 13.5px; font-weight: 700; letter-spacing: 1.6px; color: #4a4a4a; }
+  .icon { width: 13px; height: 13px; border: 2px solid #555; border-radius: 3px; margin-right: 11px; flex: none; }
+  .row { font-size: 17px; }
+  .label { width: 64px; flex: none; font-size: 15.5px; color: #2a2a2a; }
+  .value2 { padding-left: 64px; font-size: 15.5px; color: #8a8a8a; }
+  .spread { justify-content: space-between; }
+  .item { font-size: 14px; color: #3a3a3a; }
+  .amount { justify-content: flex-end; font-size: 16px; }
+  .amount b { margin-left: 6px; }
+  .small { justify-content: flex-end; font-size: 12px; color: #7a7a7a; }
+  .small.spread { justify-content: space-between; }
+  .status-bar { position: fixed; top: 0; left: 0; right: 0; height: 50px; display: flex; justify-content: space-between;
+    align-items: center; padding: 0 30px 0 34px; font-size: 16px; font-weight: 600; background: rgba(255,255,255,.92); z-index: 9; }
+  .pill { position: fixed; top: 52px; left: 50%; transform: translateX(-50%); background: #c9c9c9; color: #fff; font-size: 12px;
+    border-radius: 14px; padding: 5px 18px; z-index: 9; display: none; }
+  .bottom { position: fixed; left: 0; right: 0; bottom: 0; height: 82px; background: #fff; border-radius: 16px 16px 0 0;
+    box-shadow: 0 -2px 12px rgba(0,0,0,.08); display: grid; place-items: center; font-size: 17px; z-index: 9; }
+  .scroll { position: fixed; right: 3px; width: 3px; border-radius: 2px; background: #737373; z-index: 10; display: none; }
+  body.desktop { max-width: 520px; margin: 0 auto; }
+  body.desktop .status-bar, body.desktop .pill { display: none !important; }
+</style>
+</head>
+<body>
+<div class="status-bar"><span id="clock"></span><span>5G &#9645;</span></div>
+<div class="pill">activesg.gov.sg</div>
+<div class="hero">
+  <div class="tick" id="tick"></div>
+  <h1 id="status"></h1>
+  <p class="sub" id="statusSub"></p>
+</div>
+<div class="card cancel" id="cancelCard"><span>Need to cancel this booking?</span><span class="badge">NEW</span></div>
+<div class="card" id="detailsCard"></div>
+<div class="card" id="payCard"></div>
+<div style="height: 260px"></div>
+<div class="bottom">Back to Home</div>
+<div class="scroll" id="scroll"></div>
+<script>
+  const q = new URLSearchParams(location.search);
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  if (q.get('font')) document.documentElement.style.setProperty('--font', q.get('font'));
+  if (innerWidth > 600) document.body.classList.add('desktop');
+  const status = q.get('status') || 'confirmed';
+  const tick = document.getElementById('tick');
+  tick.className = 'tick ' + ({ confirmed: 'ok', cancelled: 'bad', pending: 'wait' })[status];
+  tick.textContent = ({ confirmed: '✓', cancelled: '✕', pending: '…' })[status];
+  document.getElementById('status').textContent =
+    ({ confirmed: 'Booking confirmed!', cancelled: 'Booking cancelled', pending: 'Payment pending' })[status];
+  document.getElementById('statusSub').textContent = ({ confirmed: 'A confirmation has been sent to your email.',
+    cancelled: 'This booking was cancelled and refunded.', pending: 'Complete payment to confirm this booking.' })[status];
+  if (status !== 'confirmed') document.getElementById('cancelCard').style.display = 'none';
+  document.getElementById('clock').textContent = q.get('clock') || '21:50';
+
+  // Lines are placed at fixed offsets (CSS px from the card's content top).
+  function lay(card, lines) {
+    let html = '';
+    for (const [top, cls, inner] of lines) html += `<div class="ln ${cls}" style="top:${22 + top}px">${inner}</div>`;
+    card.innerHTML = html;
+    card.style.height = (22 + lines.at(-1)[0] + 16 + 22) + 'px';
+  }
+  const address = (q.get('address') || '200 ANG MO KIO AVENUE 9 YIO|CHU KANG SQUASH & TENNIS|CENTRE SINGAPORE 569770').split('|');
+  const details = [
+    [0, 'heading', '<span class="icon"></span>BOOKING DETAILS'],
+    [40, 'row', `<span class="label">What</span><span>${esc(q.get('sport') || 'Squash')}</span>`],
+    [80, 'row', `<span class="label">Where</span><span>${esc(q.get('venue') || 'Yio Chu Kang Squash Centre')}</span>`],
+    ...address.map((line, i) => [108 + 24 * i, 'value2', esc(line)]),
+  ];
+  const when = details.at(-1)[0] + 40;
+  details.push([when, 'row', `<span class="label">When</span><span>${esc(q.get('when'))}</span>`],
+    [when + 28, 'value2', esc(q.get('court'))],
+    [when + 68, 'row', `<span class="label">Who</span><span>${esc(q.get('who') || 'TEST PLAYER')}</span>`],
+    [when + 100, 'value2', 'S****000Z'],
+    [when + 132, 'value2', '9000 0000']);
+  lay(document.getElementById('detailsCard'), details);
+  const price = q.get('price') || 'S$6.00';
+  lay(document.getElementById('payCard'), [
+    [0, 'heading', '<span class="icon"></span>PAYMENT RECEIPT'],
+    [40, 'item spread', `<span>${esc(q.get('item'))}</span><span>${esc(price)}</span>`],
+    [76, 'amount', `<span>Total (excl. GST):</span><b>${esc(q.get('net') || 'S$5.50')}</b>`],
+    [108, 'amount', `<span>GST:</span><b>${esc(q.get('gst') || 'S$0.50')}</b>`],
+    [140, 'amount', `<span>Total:</span><b>${esc(price)}</b>`],
+    [178, 'small', 'Receipt no. ' + esc(q.get('ref') || 'SAMPLE-0001')],
+    [198, 'small', esc(q.get('paid') || '15 Dec 2026, 9:49 pm')],
+    [218, 'small spread', '<span>Issued by</span><span>Sport Singapore (sample)</span>'],
+  ]);
+
+  // Named scroll positions, so one case renders alike at every viewport.
+  const topOf = el => document.querySelector(el).getBoundingClientRect().top + window.scrollY;
+  const bottomOf = el => document.querySelector(el).getBoundingClientRect().bottom + window.scrollY;
+  const jitter = Number(q.get('jitter') || 0);
+  const wanted = {
+    top: 0,
+    cancel: topOf('#cancelCard') - 110 - jitter,
+    details: topOf('#detailsCard') - 70 - jitter,
+    payment: bottomOf('#payCard') - innerHeight + 96 + jitter,
+  }[q.get('scroll') || 'top'];
+  const scrollTo = Math.max(0, Math.min(Math.round(wanted), document.documentElement.scrollHeight - innerHeight));
+  if (scrollTo > 0) document.querySelector('.pill').style.display = 'block';
+  window.scrollTo(0, scrollTo);
+  if (q.get('bar') === '1') {
+    const bar = document.getElementById('scroll');
+    const page = document.documentElement.scrollHeight, view = innerHeight;
+    const size = Math.max(36, view * view / page);
+    bar.style.display = 'block';
+    bar.style.height = size + 'px';
+    bar.style.top = (scrollTo / Math.max(1, page - view)) * (view - size) + 'px';
+  }
+  document.title = 'ready';
+</script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+# Only for bench/receipt-eval.mjs: gives Node the Workers AI binding the
+# screenshot import uses. Nothing here is deployed.
+name = "squashbot-receipt-eval"
+compatibility_date = "2026-08-01"
+
+[ai]
+binding = "AI"
+remote = true

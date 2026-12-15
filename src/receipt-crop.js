@@ -16,11 +16,36 @@ function dimensions(bytes) {
   return [0, 0];
 }
 
+// A screenshot taken mid-scroll carries the phone's scroll indicator: a thin
+// grey bar near the right edge. Counted as ink, it joined every line beside
+// it into one block, so no layout was found and every such screenshot went to
+// review without a photo (15 Dec 2026). Columns near either edge with an
+// unbroken dark run taller than any line of text are left out of the scan.
+// Text at the edge is kept: no glyph is that tall.
+function scrollBars(pixels, width, height) {
+  const ignored = new Uint8Array(width);
+  const band = Math.ceil(width * 0.06);
+  const tallest = Math.max(24, Math.ceil(height * 0.025));
+  for (let x = 0; x < width; x++) {
+    if (x === band) x = Math.max(band, width - band);
+    let run = 0;
+    for (let y = 0, p = 4 * x; y < height; y++, p += 4 * width) {
+      run = pixels[p + 3] === 255 && pixels[p + 1] < 166 ? run + 1 : 0;
+      if (run > tallest) {
+        ignored[x] = 1;
+        break;
+      }
+    }
+  }
+  return ignored;
+}
+
 // ActiveSG's What, Where and When have aligned labels. Address lines
 // start in the value column, as does the court line directly below When.
 // Include only the first Who line. Locate the payment block separately.
 function bounds(pixels, width, height) {
   const rows = [];
+  const ignored = scrollBars(pixels, width, height);
   for (let y = 0; y < height; y++) {
     let first = width, last = 0, count = 0;
     for (let x = 0, p = 4 * y * width; x < width; x++, p += 4) {
@@ -29,7 +54,7 @@ function bounds(pixels, width, height) {
         pixels.fill(255, p, p + 4);
         continue;
       }
-      if (pixels[p + 1] >= 166) continue;
+      if (pixels[p + 1] >= 166 || ignored[x]) continue;
       first = Math.min(first, x);
       last = x;
       count++;
@@ -42,6 +67,18 @@ function bounds(pixels, width, height) {
       prev.left = Math.min(prev.left, first);
       prev.right = Math.max(prev.right, last);
     }
+  }
+  // At desktop scale a line's descenders ("g", "q") can come through as a
+  // sliver of their own a few pixels below it, which broke the sequence of
+  // lines and lost the layout. A sliver at most two pixels tall that close to
+  // the line above it joins that line.
+  for (let i = rows.length - 1; i > 0; i--) {
+    const row = rows[i], prev = rows[i - 1];
+    if (row.end - row.start > 2 || row.start - prev.end > 5) continue;
+    prev.end = row.end;
+    prev.left = Math.min(prev.left, row.left);
+    prev.right = Math.max(prev.right, row.right);
+    rows.splice(i, 1);
   }
   const hits = [];
   for (let i = 0; i + 4 < rows.length; i++) {

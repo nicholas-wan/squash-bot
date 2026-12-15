@@ -41,6 +41,37 @@ it.each([true, false])('joins name and receipt without the two private rows (PNG
   } finally { image.free(); }
 });
 
+// Paints grey (115) into an RGBA copy of the payment fixture and crops it.
+function cropWith(paint) {
+  const original = PhotonImage.new_from_byteslice(sampleImage(1, true, true));
+  const w = original.get_width(), h = original.get_height();
+  const pixels = original.get_raw_pixels();
+  original.free();
+  paint((x, y) => pixels.fill(115, (y * w + x) * 4, (y * w + x) * 4 + 3));
+  const png = new PhotonImage(pixels, w, h);
+  try {
+    const bytes = cropReceipt(png.get_bytes());
+    if (!bytes) return null;
+    const image = PhotonImage.new_from_byteslice(bytes);
+    try { return image.get_height(); } finally { image.free(); }
+  } finally { png.free(); }
+}
+
+// 15 Dec 2026: an iPhone scroll indicator down the right edge joined every
+// row into one, so a real receipt was refused before it was ever read.
+it('ignores a scroll indicator at the edge of the screenshot', () => {
+  expect(cropWith(dot => {
+    for (let y = 40; y < 700; y++) for (let x = 360; x < 364; x++) dot(x, y);
+  })).toBe(532);
+});
+
+// At desktop scale a descender can leave a sliver row just under its line.
+it('merges a descender sliver into the line above it', () => {
+  expect(cropWith(dot => {
+    for (let y = 248; y < 250; y++) for (let x = 40; x < 80; x++) dot(x, y);
+  })).toBe(532);
+});
+
 it.each([false, true])('keeps the name and crops before the private line (PNG %s)', png => {
   const image = PhotonImage.new_from_byteslice(cropReceipt(sampleImage(2, png)));
   try {

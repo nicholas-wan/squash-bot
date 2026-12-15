@@ -8,3 +8,7 @@ backup-*.sql
 # One-off live repairs: they name real people, ids and balances, so they stay
 # on this machine and never in the public repo.
 repairs/
+
+# Generated screenshot-eval images and results. Real screenshots used with
+# --real hold names and phone numbers, so none of this is committed.
+bench/receipts/out/

@@ -42,12 +42,40 @@ photos. Migration 028 and Photon WASM support 4 megapixel inputs and
 of private copies. Migration 029 tracks pending review expiry with or
 without a cropped image. Apply it before deploying the review flow.
 
-Workers AI runs three Moondream queries on the upload. For supported
-layouts two additional Qwen vision queries independently read the
-Where/When/court area and the payment line. Each receives only its
-own strip. If either independent check fails, a valid primary reading
-requires private confirmation. Invalid primary data or an unverified
-status stops import. No step contacts ActiveSG to verify a reservation.
+Workers AI runs four Moondream queries on the upload: the booking as
+JSON, a second JSON reading worded differently, the page heading, and the
+sport on the What line. The prompts use concrete example bookings, not
+placeholders: with placeholders the model copied "Day, DD Mon" or dropped
+the weekday, and every import failed (13–15 Dec 2026). A reading that copies
+an example court or date is discarded. For supported layouts two additional
+Qwen vision queries independently read the Where/When/court area and the
+payment line. Each receives only its own strip. The crop ignores a phone's
+scroll indicator at the edge of the image.
+
+The heading decides the status in code, not in the model: cancelled,
+pending, failed or refunded refuses; "Booking confirmed" or the "cancel this
+booking" link counts as active; anything else, including a heading scrolled
+off the top, sends the booking to review. A reading that says the booking
+is not confirmed, adds fields, or names a time that has passed refuses
+outright. A missing weekday, a single usable reading, an unusual date or a
+failed independent check asks for private confirmation. Each import logs
+one `Receipt import` line of codes (crop, reads, status, sport, outcome) for
+`npx wrangler tail`, never the receipt's text. No step contacts ActiveSG to
+verify a reservation.
+
+**Screenshot evaluation.** Change a prompt only after running the eval.
+`npm run eval:receipts:data` renders a synthetic ActiveSG page
+(`bench/receipts/page.html`, invented data only) in headless Chrome at phone
+and desktop sizes, scrolled to different points, with JPEG, grain, blur and
+dimming noise: a `dev` set and a `holdout` set, written to
+`bench/receipts/out/`. `npm run eval:receipts` runs the `dev` cases through the
+real Workers AI binding (Cloudflare login needed) and exits 1 if any wrong or
+negative case is added automatically; name other sets after `--`, for example
+`npm run eval:receipts -- holdout real`. Keep `holdout` for a final check, not
+for tuning. `node bench/receipts/generate.mjs
+--real <image> --court <n> --start <iso> --now <iso>` makes noisy variants of
+a real screenshot. `bench/receipts/out/` is ignored by git; real screenshots
+hold names and phone numbers and must never be committed.
 
 Secrets: `BOT_TOKEN`, `WEBHOOK_SECRET`
 (letters, numbers, `_`, `-` only), and `ADMIN_SECRET`. Promoting the bot can

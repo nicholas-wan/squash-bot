@@ -24,7 +24,7 @@ const photos = [
 const photoCommand = { chat, from, message_id: 32, caption: '/book', photo: photos };
 
 describe('ActiveSG screenshot booking', () => {
-  let sql, env, calls, readDetails, readStatus, slot, payment, readIndependent;
+  let sql, env, calls, readDetails, readStatus, readSport, slot, payment, readIndependent;
   const answer = value => ({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(value) } }] });
 
   beforeEach(() => {
@@ -32,6 +32,7 @@ describe('ActiveSG screenshot booking', () => {
     sql = schemaDb();
     readDetails = vi.fn(async () => ({ result: { answer: JSON.stringify(receipt) } }));
     readStatus = vi.fn(async () => ({ answer: 'Booking confirmed!' }));
+    readSport = vi.fn(async () => ({ answer: 'Squash' }));
     slot = { venue: 'Yio Chu Kang Squash Centre', court: receipt.court, when: receipt.when };
     payment = { sport: 'Squash', slot: '13 Dec, 9:00 pm' };
     readIndependent = vi.fn(async input =>
@@ -39,7 +40,9 @@ describe('ActiveSG screenshot booking', () => {
     env = {
       DB: d1(sql), BOT_TOKEN: 'test-token', WEBHOOK_SECRET: 'test-webhook', ALLOWED_CHATS: String(chat.id),
       AI: { run: vi.fn(async (_, input) =>
-        input.messages ? readIndependent(input) : input.question.startsWith('Read the top status') ? readStatus() : readDetails()) },
+        input.messages ? readIndependent(input)
+          : input.question.startsWith('Copy the large heading') ? readStatus()
+          : input.question.startsWith('What sport') ? readSport() : readDetails()) },
     };
     calls = [];
     let id = 100;
@@ -103,8 +106,8 @@ describe('ActiveSG screenshot booking', () => {
     const download = globalThis.fetch.mock.calls.find(([url]) => url.includes('/file/bot'));
     expect(download[1].redirect).toBe('manual');
     expect(calls).toContainEqual({ method: 'getFile', body: { file_id: 'full' } });
-    expect(env.AI.run).toHaveBeenCalledTimes(5);
-    expect(new Set(env.AI.run.mock.calls.map(([, input]) => input.question).filter(Boolean)).size).toBe(3);
+    expect(env.AI.run).toHaveBeenCalledTimes(6);
+    expect(new Set(env.AI.run.mock.calls.map(([, input]) => input.question).filter(Boolean)).size).toBe(4);
     expect(env.AI.run).toHaveBeenCalledWith('@cf/moondream/moondream3.1-9B-A2B',
       expect.objectContaining({ image: expect.stringMatching(/^data:image\/jpeg;base64,/), reasoning: false }));
     expect(bookings()).toEqual([{
@@ -497,13 +500,104 @@ describe('ActiveSG screenshot booking', () => {
     expect(privateMessages()[0].text).toContain('No booking added');
   });
 
-  it.each(['Booking cancelled', 'Pending payment', 'UNKNOWN', 'Confirmed but cancelled', ''])(
-    'blocks unclear or inactive status %s even when both reads agree', async status => {
+  it.each(['Booking cancelled', 'Payment pending', 'Pending', 'Booking confirmed but cancelled',
+    'This booking was cancelled and refunded.'])(
+    'refuses an inactive status %s even when both reads agree', async status => {
       readStatus.mockResolvedValue({ answer: status });
       await handleUpdate(env, { message: photoCommand });
       expect(bookings()).toEqual([]);
-      expect(privateMessages()[0].text).toContain('verify an active booking');
+      expect(reviews()).toEqual([]);
+      expect(privateMessages()[0].text).toContain('looks cancelled or unpaid');
     });
+
+  // The heading scrolled out of view is the commonest phone screenshot. The
+  // model then copies other page text: never automatic, never refused.
+  it.each(['NONE', '', 'BOOKING DETAILS What Squash Where Yio Chu Kang', 'NEED TO CANCEL T...'])(
+    'sends an unseen status %j to review rather than adding or refusing it', async status => {
+      readStatus.mockResolvedValue({ answer: status });
+      await handleUpdate(env, { message: photoCommand });
+      onlyDraft();
+      expect(privateMessages().at(-1).text).toContain('heading was not visible');
+    });
+
+  it.each(['Tennis', 'Badminton', 'Table Tennis'])('refuses a %s booking read as a squash court', async sport => {
+    readSport.mockResolvedValue({ answer: sport });
+    await handleUpdate(env, { message: photoCommand });
+    expect(bookings()).toEqual([]);
+    expect(reviews()).toEqual([]);
+    expect(privateMessages()[0].text).toContain('not a squash booking');
+  });
+
+  // The answers Moondream gave on 15 Dec 2026 for a real screenshot under the
+  // placeholder prompts. Each refused the booking outright.
+  it('opens review from one usable reading instead of refusing (15 Dec 2026 failure)', async () => {
+    readDetails
+      .mockResolvedValueOnce({ answer: JSON.stringify({ ...receipt, when: '13 Dec, 9:00 pm' }) })
+      .mockResolvedValueOnce({ answer: JSON.stringify({ ...receipt, when: 'Day, DD Mon, 13 Dec, H:00 pm' }) });
+    readStatus.mockResolvedValue({ answer: 'Need to cancel this booking?' });
+    await handleUpdate(env, { message: photoCommand });
+    onlyDraft();
+    expect(privateMessages().at(-1).text).toContain('Only one of the two readings');
+    expect(privateMessages().at(-1).text).toContain('Court 2');
+  });
+
+  it('reviews two agreeing readings that both lack the weekday', async () => {
+    readDetails.mockResolvedValue({ answer: JSON.stringify({ ...receipt, when: '13 Dec, 9:00 pm' }) });
+    await handleUpdate(env, { message: photoCommand });
+    onlyDraft();
+    expect(privateMessages().at(-1).text).toContain('weekday was not read');
+  });
+
+  it.each([
+    ['its example court', { court: 'Squash Court 07' }],
+    ['its example date', { when: 'Fri, 20 Nov, 7 pm' }],
+  ])('discards a reading that copies %s', async (_, copy) => {
+    readDetails.mockResolvedValueOnce({ answer: JSON.stringify({ ...receipt, ...copy }) });
+    await handleUpdate(env, { message: photoCommand });
+    onlyDraft();
+    expect(privateMessages().at(-1).text).toContain('Only one of the two readings');
+  });
+
+  it.each([
+    ['prose beside the object', `${JSON.stringify(receipt)} Note: this booking shows as cancelled.`],
+    ['an array', `[${JSON.stringify(receipt)}]`],
+    ['a court without the sport', JSON.stringify({ ...receipt, court: 'Court 2' })],
+  ])('never auto-adds a reading with %s', async (_, answer) => {
+    readDetails.mockResolvedValue({ answer });
+    await handleUpdate(env, { message: photoCommand });
+    expect(bookings()).toEqual([]);
+  });
+
+  it.each([
+    ['says it is not confirmed', { confirmed: false }],
+    ['adds a field', { ...receipt, cancelled: true }],
+    ['shows a date that has passed', { ...receipt, when: 'Fri, 11 Dec, 9 pm' }],
+  ])('refuses when either reading %s, even if the other is fine', async (_, veto) => {
+    readDetails.mockResolvedValueOnce({ answer: JSON.stringify(veto) });
+    await handleUpdate(env, { message: photoCommand });
+    expect(bookings()).toEqual([]);
+    expect(reviews()).toEqual([]);
+    expect(privateMessages()[0].text).toContain('No booking added');
+  });
+
+  it('requires a weekday from the independent reader before adding automatically', async () => {
+    slot.when = '13 Dec, 9 pm';
+    await handleUpdate(env, { message: photoCommand });
+    onlyDraft();
+  });
+
+  it('logs codes for every import, never what was read', async () => {
+    const lines = [];
+    vi.spyOn(console, 'log').mockImplementation(line => lines.push(String(line)));
+    await handleUpdate(env, { message: photoCommand });
+    readDetails.mockResolvedValueOnce({ answer: '{"confirmed":false}' });
+    await handleUpdate(env, { message: { ...photoCommand, message_id: 77 } });
+    const imports = lines.filter(line => line.startsWith('Receipt import '));
+    expect(imports).toHaveLength(2);
+    expect(JSON.parse(imports[0].slice(15))).toMatchObject({ outcome: 'auto', reads: ['ok', 'ok'], status: 'active' });
+    expect(JSON.parse(imports[1].slice(15))).toMatchObject({ outcome: 'rejected', reads: ['unconfirmed', 'ok'] });
+    for (const line of imports) expect(line).not.toMatch(/Squash Court|13 Dec|Yio Chu Kang|Test Player/i);
+  });
 
   it('distinguishes the cancellation link from cancellation, allowing equivalent dates', async () => {
     readStatus.mockResolvedValue({ answer: 'Need to cancel this booking?' });
