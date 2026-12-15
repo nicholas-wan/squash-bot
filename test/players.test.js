@@ -237,7 +237,7 @@ describe('player identity', () => {
 });
 
 describe('remembering a player', () => {
-  it('sends the three ordered identity statements in one D1 batch', async () => {
+  it('sends the four ordered identity statements in one D1 batch', async () => {
     const statements = [];
     const batches = [];
     const run = vi.fn();
@@ -257,7 +257,7 @@ describe('remembering a player', () => {
     await rememberPlayer({ DB: db }, { id: 42, username: 'Alice' });
     expect(batches).toHaveLength(1);
     expect(batches[0]).toEqual(statements);
-    expect(batches[0]).toHaveLength(3);
+    expect(batches[0]).toHaveLength(4);
     expect(run).not.toHaveBeenCalled();
   });
 

@@ -88,7 +88,8 @@ describe('updatePinnedMessage', () => {
       .toEqual(['editMessageText', 'unpinChatMessage', 'sendMessage', 'pinChatMessage']);
     expect(db.runs).toHaveLength(1);
     expect(db.runs[0].sql).toContain('INSERT INTO settings');
-    expect(db.runs[0].args).toEqual([-123, 77]);
+    // Recorded only over the board it replaces (55), or over none.
+    expect(db.runs[0].args).toEqual([-123, 77, 55]);
   });
 
   it('throws rather than pinning a second board when Telegram is rate limiting', async () => {

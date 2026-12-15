@@ -1,4 +1,5 @@
 import { deleteMessage, editMessage, pinMessage, sendMessage, unpinMessage } from './telegram.js';
+import { queuePinnedRefresh } from './refresh-queue.js';
 
 const DEFAULT_TZ = 'Asia/Singapore';
 // Must match the DEFAULT on settings.tz in schema.sql.
@@ -106,9 +107,12 @@ export async function updatePinnedMessage(env, chatId, column, html, replyMarkup
   const existingId = setting && setting[column];
 
   if (!html) {
+    // Only the message just taken down is forgotten: another Worker may
+    // have pinned a fresh one meanwhile, and forgetting that one would leave
+    // it pinned beside the next.
     if (existingId && await removePinned(env, chatId, column, existingId, label)) {
-      await env.DB.prepare(`UPDATE settings SET ${column} = NULL WHERE chat_id = ?`)
-        .bind(chatId).run();
+      await env.DB.prepare(`UPDATE settings SET ${column} = NULL WHERE chat_id = ? AND ${column} = ?`)
+        .bind(chatId, existingId).run();
     }
     // Null either way: there is nothing to show, even when an old message is
     // kept pinned saying so.
@@ -140,11 +144,22 @@ export async function updatePinnedMessage(env, chatId, column, html, replyMarkup
     await deleteMessage(env, chatId, sent.result.message_id);
     throw new Error(`Could not pin ${label}: ${pinned.description || 'check the bot admin permissions'}`);
   }
-  await env.DB.prepare(
+  // Recorded only over the message this redraw started from, or over none.
+  // The cron and a webhook run in separate Workers, so both can find no board
+  // and post one each; whichever records second has the copy nobody will
+  // ever edit again, so it takes that copy down rather than leave two pinned.
+  const recorded = await env.DB.prepare(
     `INSERT INTO settings (chat_id, ${column}) VALUES (?, ?)
-     ON CONFLICT(chat_id) DO UPDATE SET ${column} = excluded.${column}`
-  ).bind(chatId, sent.result.message_id).run();
-  return sent.result.message_id;
+     ON CONFLICT(chat_id) DO UPDATE SET ${column} = excluded.${column}
+     WHERE settings.${column} IS NULL OR settings.${column} = ?`
+  ).bind(chatId, sent.result.message_id, existingId ?? null).run();
+  if (recorded.meta.changes) return sent.result.message_id;
+  const dropped = await deleteMessage(env, chatId, sent.result.message_id);
+  if (!dropped.ok) await unpinMessage(env, chatId, sent.result.message_id);
+  // The other copy may show an older reading; maintenance redraws it.
+  await queuePinnedRefresh(env, chatId, column === 'board_message_id' ? 'board' : 'tab');
+  const current = await pinnedIds(env, chatId);
+  return (current && current[column]) || null;
 }
 
 // The monthly tab notice: from which balance it is queued, and on which day

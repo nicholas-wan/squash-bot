@@ -123,3 +123,20 @@ it.each([false, true])('keeps the name and crops before the private line (PNG %s
     expect(image.get_width()).toBeLessThan(740);
   } finally { image.free(); }
 });
+
+// The cap is what keeps a small file that decodes to a huge canvas from
+// exhausting the Worker's memory. The same card on a canvas just under and just
+// over four megapixels shows the cap, not the layout, decides.
+it('decodes nothing over four megapixels, however well the card reads', () => {
+  const source = PhotonImage.new_from_byteslice(sampleImage(1, true, true));
+  const card = source.get_raw_pixels();
+  source.free();
+  const encode = (height) => {
+    const pixels = new Uint8Array(370 * height * 4).fill(255);
+    pixels.set(card);
+    const image = new PhotonImage(pixels, 370, height);
+    try { return image.get_bytes_jpeg(95); } finally { image.free(); }
+  };
+  expect(cropReceipt(encode(10800))).not.toBeNull(); // 3,996,000 pixels
+  expect(cropReceipt(encode(10820))).toBeNull(); // 4,003,400 pixels
+});

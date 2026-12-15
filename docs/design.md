@@ -266,8 +266,10 @@ admins can start a booking with ordinary group text. Other members use
 `/book`. The private form quotes the booking so the sender can check it.
 An ordinary message like “+1 for squash” stays where it is. A form Telegram
 delivers publicly is removed. Group bookings get a private receipt with
-**OK** and **🗑 Cancel booking**. A direct chat keeps its confirmation in
-the same conversation. The separate availability
+**OK** and **🗑 Cancel booking**. In a direct chat the form turns into an
+**Added to the group board** line. The bot deletes it later, counted from
+when the form opened: within 30 minutes for a screenshot, a day for a typed
+booking. The pinned board is the lasting record. The separate availability
 announcement shows the court, time, free slots and who is on it already, so
 "should I join" is answerable from the message; it does not name the booker.
 
@@ -381,8 +383,10 @@ of the ledger stays append-only.
 
 Booking ids are small sequential numbers, so editing or removing one — by command,
 from the receipt, or from **⚙️ Manage** — is limited to whoever booked the court and to group
-admins. Once the court starts, only a group admin can change or cancel it: the
-tab is charged when the booking expires, so a cancellation during the hour of
-play — or a move to tomorrow and a cancellation there — would erase everyone's
-share of a court that was played. A court that has already been played cannot be
-edited or cancelled at all, by anybody; it has to reach the tab.
+admins. Once the court starts, its date, court and time are fixed for
+everyone, admins included; only a group admin can still cancel it or change
+who is on it, until it ends. The tab is charged when the booking expires, so a
+cancellation during the hour of play — or a move to tomorrow and a
+cancellation there — would erase everyone's share of a court that was played.
+A court that has already been played cannot be edited or cancelled at all, by
+anybody; it has to reach the tab.

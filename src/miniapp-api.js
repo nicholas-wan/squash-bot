@@ -91,9 +91,40 @@ async function conflictReply(env, chatId, error) {
   }, 409);
 }
 
+// Every request the page sends is a handful of short fields. Anything larger is
+// refused before it is parsed, and anything but a JSON object reads as empty:
+// `null` used to reach the handlers and fail on `body.token` with a 500.
+const MAX_BODY_BYTES = 16 * 1024;
+const TOO_LARGE = Symbol('too large');
+const TOO_LARGE_MESSAGE = 'That request is too large.';
+
 async function readBody(request) {
   try {
-    return await request.json();
+    // Counted in bytes, not characters, as it arrives: a streamed body has no
+    // length to refuse up front, and reading it to the end first let anyone
+    // with launch data make the Worker hold as much as they cared to send.
+    const reader = request.body?.getReader();
+    if (!reader) return {};
+    const chunks = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_BODY_BYTES) {
+        reader.cancel().catch(() => {});
+        return TOO_LARGE;
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(size);
+    let at = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, at);
+      at += chunk.byteLength;
+    }
+    const body = JSON.parse(new TextDecoder().decode(bytes));
+    return body && typeof body === 'object' && !Array.isArray(body) ? body : {};
   } catch {
     return {};
   }
@@ -359,6 +390,9 @@ export async function handleMiniAppApi(request, env, path, now = Date.now(), ctx
 }
 
 async function miniAppReply(request, env, path, now, defer) {
+  if (Number(request.headers.get('Content-Length')) > MAX_BODY_BYTES) {
+    return json({ ok: false, message: TOO_LARGE_MESSAGE }, 413);
+  }
   const header = request.headers.get('Authorization') || '';
   const session = header.startsWith('tma ')
     ? await verifyInitData(env, header.slice(4), now) : null;
@@ -406,6 +440,7 @@ async function miniAppReply(request, env, path, now, defer) {
         [body] = await Promise.all([
           bodyRead, rememberPlayer(env, user), rememberLedgerIdentity(env, chatId, user),
         ]);
+        if (body === TOO_LARGE) return json({ ok: false, message: TOO_LARGE_MESSAGE }, 413);
       }
       return await handler({ env, chatId, match, body, user, admin, now, defer });
     } catch (error) {

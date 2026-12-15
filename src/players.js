@@ -235,6 +235,17 @@ export async function rememberPlayer(env, from) {
   // cost this person their own seat nor be merged into it. Where somebody
   // else holds the slug, their old-slug row is left exactly as it was:
   // matchesPlayer follows the numeric id, so it still finds them.
+  //
+  // A +1 on the row about to go moves to the one that stays first: it is the
+  // same person, and their friend still played and still owes a share.
+  env.DB.prepare(
+    `UPDATE booking_players SET heads = (
+        SELECT MAX(old.heads) FROM booking_players AS old
+         WHERE old.booking_id = booking_players.booking_id AND old.user_id = ? AND old.slug != ?)
+      WHERE slug = ? AND user_id = ? AND heads < (
+        SELECT MAX(old.heads) FROM booking_players AS old
+         WHERE old.booking_id = booking_players.booking_id AND old.user_id = ? AND old.slug != ?)`
+  ).bind(who.userId, who.slug, who.slug, who.userId, who.userId, who.slug),
   env.DB.prepare(
     `DELETE FROM booking_players
       WHERE user_id = ? AND slug != ?
@@ -503,6 +514,13 @@ async function ownSlotBatch(env, chatId, bookingId, from, action) {
     : rows.length ? 'identity-conflict' : 'full', booking };
 }
 
+// The court is charged to whoever is on it as it ends, so an admin's change
+// checks it is still open inside the write itself, as Join and Leave do. A
+// check in an earlier read let a change racing the end land after the charge,
+// or seat somebody on a booking already swept away.
+const STILL_OPEN = 'EXISTS (SELECT 1 FROM bookings ob WHERE ob.id = ? AND ob.chat_id = ? AND ob.ends_at > ?)';
+const stillOpen = (env, chatId, bookingId) => [bookingId, dataChatId(env, chatId), Date.now()];
+
 // Admins can take someone off a roster right up to the end of the slot, which is
 // also how a no-show is kept off the tab: charging happens once the court
 // expires, using whoever is still on the roster then.
@@ -514,8 +532,8 @@ export async function removeBookingPlayer(env, chatId, bookingId, playerRowId) {
   ]);
   if (!booking || !player) return null;
   const removed = await env.DB.prepare(
-    'DELETE FROM booking_players WHERE id = ? AND booking_id = ?'
-  ).bind(playerRowId, bookingId).run();
+    `DELETE FROM booking_players WHERE id = ? AND booking_id = ? AND ${STILL_OPEN}`
+  ).bind(playerRowId, bookingId, ...stillOpen(env, chatId, bookingId)).run();
   return removed.meta.changes ? { player, booking } : null;
 }
 
@@ -585,16 +603,18 @@ export async function adminAddPlayer(env, chatId, bookingId, player, addedByUser
      WHERE NOT EXISTS (
        SELECT 1 FROM booking_players WHERE booking_id = ? AND user_id = ?
      )
+     AND ${STILL_OPEN}
      AND (
        SELECT COALESCE(SUM(heads), 0) FROM booking_players WHERE booking_id = ?
      ) <= ?`
   ).bind(
     bookingId, chatId, player.user_id || null, player.slug, player.name,
     addedByUserId || null, heads, Date.now(),
-    bookingId, player.user_id || null, bookingId, capacity - heads
+    bookingId, player.user_id || null, ...stillOpen(env, chatId, bookingId), bookingId, capacity - heads
   );
   const { changed: added, actorRevision } = await captureActorMutation(env, statement, bookingId, player.user_id, player.slug);
   if (added.meta.changes) return { status: 'added', booking, actorRevision };
+  if (!(await openBooking(env, chatId, bookingId))) return { status: 'gone' };
   const existing = await env.DB.prepare(
     'SELECT id FROM booking_players WHERE booking_id = ? AND (slug = ? OR user_id = ?)'
   ).bind(bookingId, player.slug, player.user_id || null).first();
@@ -603,7 +623,8 @@ export async function adminAddPlayer(env, chatId, bookingId, player, addedByUser
 
 // Flips an existing member between one head and two. Granting the +1 checks
 // capacity inside the update, the same race-proof shape as the inserts;
-// taking it back always succeeds, since it only frees a slot. Charging reads
+// taking it back needs no room, since it only frees a slot, but like every
+// change here it is refused once the court has ended. Charging reads
 // heads when the court expires, so flipping any time before then is enough.
 //
 // `want` is the state the tapper saw it end up in: true for on, false for off.
@@ -621,19 +642,21 @@ export async function togglePlusOne(env, chatId, bookingId, playerRowId, want) {
   if (want !== undefined && Boolean(want) === on) return { status: 'same', booking, player };
   if (on) {
     const { changed: dropped, actorRevision } = await captureActorMutation(env, env.DB.prepare(
-      'UPDATE booking_players SET heads = 1 WHERE id = ? AND heads > 1'
-    ).bind(playerRowId), bookingId, player.user_id, player.slug);
-    return dropped.meta.changes
-      ? { status: 'minus', booking, player, actorRevision }
-      : { status: 'same', booking, player };
+      `UPDATE booking_players SET heads = 1 WHERE id = ? AND heads > 1 AND ${STILL_OPEN}`
+    ).bind(playerRowId, ...stillOpen(env, chatId, bookingId)), bookingId, player.user_id, player.slug);
+    if (dropped.meta.changes) return { status: 'minus', booking, player, actorRevision };
+    return (await openBooking(env, chatId, bookingId))
+      ? { status: 'same', booking, player } : { status: 'gone' };
   }
   const capacity = booking.capacity || DEFAULT_CAPACITY;
   const { changed: bumped, actorRevision } = await captureActorMutation(env, env.DB.prepare(
     `UPDATE booking_players SET heads = 2
-     WHERE id = ? AND heads = 1
+     WHERE id = ? AND heads = 1 AND ${STILL_OPEN}
        AND (SELECT COALESCE(SUM(heads), 0) FROM booking_players WHERE booking_id = ?) < ?`
-  ).bind(playerRowId, bookingId, capacity), bookingId, player.user_id, player.slug);
+  ).bind(playerRowId, ...stillOpen(env, chatId, bookingId), bookingId, capacity),
+  bookingId, player.user_id, player.slug);
   if (bumped.meta.changes) return { status: 'plus', booking, player, actorRevision };
+  if (!(await openBooking(env, chatId, bookingId))) return { status: 'gone' };
   // Missed: either the court is full, or a tap a moment ago already turned it
   // on, which for a tap that wanted it on is no change rather than "full".
   const now = await env.DB.prepare('SELECT heads FROM booking_players WHERE id = ?')

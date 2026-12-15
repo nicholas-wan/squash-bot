@@ -34,7 +34,7 @@ DEFAULT_CAPACITY = "3"
 # charged at the evening rate all day.
 # PUBLIC_HOLIDAYS = "2027-01-01,2027-02-06"
 # Optional. The Mini App's direct link from @BotFather (/newapp), e.g.
-# https://t.me/<bot>/manage. When set, the pinned board gets a ⚙️ Manage
+# https://t.me/<bot>/manage. When set, the pinned board gets a 🎾 Courts
 # button that opens the app over the chat. Register the app with the URL
 # https://<your-worker>/app/.
 # MINI_APP_URL = "https://t.me/YourBot/manage"

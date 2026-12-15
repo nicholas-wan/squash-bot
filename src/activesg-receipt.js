@@ -72,7 +72,8 @@ const OTHER_SPORT = /\b(?:tennis|badminton|pickleball|basketball|volleyball|foot
 
 function sportOf(text) {
   const word = typeof text === 'string' ? text.trim().replace(/[.!"']/g, '') : '';
-  if (/^squash$/i.test(word)) return 'squash';
+  // "Squash court" is still squash; any other two words count as a sport.
+  if (/^squash(?: courts?)?$/i.test(word)) return 'squash';
   if (/^(?:none|unclear|unknown|n\/a)$/i.test(word)) return 'unknown';
   if (OTHER_SPORT.test(word)) return 'other';
   return /^[a-z]+(?:[ -][a-z]+)?$/i.test(word) ? 'other' : 'unknown';

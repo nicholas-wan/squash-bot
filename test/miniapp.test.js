@@ -5,7 +5,6 @@ import { miniAppLink } from '../src/miniapp-link.js';
 import { signInitData, verifyInitData } from '../src/miniapp-auth.js';
 import { d1, schemaDb } from './d1.js';
 import { clearAdminCache } from '../src/players.js';
-import { d1, schemaDb } from './d1.js';
 
 const TOKEN = 'test-token';
 const CHAT = -123456789;
@@ -301,7 +300,7 @@ describe('Mini App API', () => {
     )).json();
     expect(plus).toMatchObject({ ok: true, message: 'Nick already brings a +1.' });
     expect(plus.court.id).toBe(3);
-    expect(ran.some((sql) => sql.startsWith('UPDATE booking_players SET heads'))).toBe(false);
+    expect(ran.some((sql) => /^UPDATE booking_players SET heads = [12]\b/.test(sql))).toBe(false);
     // Another admin opened the slot first: the guarded raise misses, and the
     // court already holds more than this screen showed.
     const raised = { ...futureBooking(), capacity: 4 };

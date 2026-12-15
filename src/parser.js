@@ -457,7 +457,9 @@ export function timingFromDraft(draft, nowMs, tz) {
 
   let endsAt = startsAt + 60 * 60 * 1000;
   if (draft.end) {
-    const endMinutes = draft.end.h * 60 + draft.end.mi;
+    // Midnight reads as 0:00, which would be refused as finishing before the
+    // start rather than after the courts close.
+    const endMinutes = (draft.end.h * 60 + draft.end.mi) || 24 * 60;
     if (endMinutes <= startMinutes) {
       throw new BookingParseError('The finish time has to be after the start time.');
     }
@@ -474,8 +476,10 @@ export function timingFromDraft(draft, nowMs, tz) {
   // asleep, and too late to plan around — so it is reminded at 8pm the
   // evening before instead, and the reminder says tomorrow.
   const HOUR = 60 * 60 * 1000;
+  // The day before as a date, not 24 hours back: on a day the clocks change,
+  // 24 hours back from 8pm is 7pm or 9pm.
   const reminderAt = startMinutes < 11 * 60
-    ? zonedEpoch(y, mo, d, 20, 0, tz) - 24 * HOUR
+    ? zonedEpoch(y, mo, d - 1, 20, 0, tz)
     : zonedEpoch(y, mo, d, 10, 0, tz);
   // The two-hour reminder only earns its place when it says something the day's
   // reminder did not: one that lands within two hours of it, or before 7am,

@@ -780,6 +780,13 @@ export async function draftAdjustment(env, chatId, player, cents, reason, actor)
   return { id: inserted.meta.last_row_id, balance };
 }
 
+// The maintenance pass's share of the same sweep: a preview nobody confirms
+// holds a name, an amount and a reason, and no new /debt may ever come along
+// to clear it. takeDraft already ignores it after a day.
+export async function pruneDebtDrafts(env, now = Date.now()) {
+  await env.DB.prepare('DELETE FROM debt_drafts WHERE created_at < ?').bind(now - DRAFT_TTL_MS).run();
+}
+
 // Taken, not read: the delete is what makes a second Confirm tap find nothing
 // rather than write the entry twice. Only the admin who typed it may confirm
 // it, since the preview was shown to them alone. Null means it has gone.

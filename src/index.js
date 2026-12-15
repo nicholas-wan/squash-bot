@@ -28,7 +28,7 @@ import { BookingParseError } from './parser.js';
 import { formatMoney } from './pricing.js';
 import {
   adjustBalance, adjustmentNote, confirmSettleMarkup, draftAdjustment, matchAccount,
-  followUp, myTabView, parseDebtAdjustment, recentAdjustments, settleMarkup, settleUser,
+  followUp, myTabView, parseDebtAdjustment, pruneDebtDrafts, recentAdjustments, settleMarkup, settleUser,
   tabBalances, takeDraft, theirTabView, undoAdjustment, updateTab,
 } from './tab.js';
 import {
@@ -1807,7 +1807,8 @@ export default {
 
   async scheduled(_event, env, ctx) {
     ctx.waitUntil((async () => {
-      const maintenance = await runScheduledMaintenance(env, runMaintenance, pruneBookingDrafts);
+      const maintenance = await runScheduledMaintenance(env, runMaintenance,
+        (env, now) => Promise.all([pruneBookingDrafts(env, now), pruneDebtDrafts(env, now)]));
       if (!maintenance.ok) {
         console.log(`Maintenance heartbeat withheld: ${maintenance.failures.join('; ')}`);
         return;

@@ -29,7 +29,7 @@ the bot's behaviour is in [design.md](design.md).
 
 The D1 database is bound as `DB`. `REMINDER_RECOVERY` is the recovery queue
 binding: it retains known failed work independently of database availability.
-The D1 database is bound as `DB`. The Cloudflare Workers AI binding `AI`
+The Cloudflare Workers AI binding `AI`
 enables ActiveSG screenshot recognition. Setting `OWNER_USER_ID` also enables
 automatic processing of that account’s photos and image files in allowed
 groups, even without a caption. The bot requests deletion before recognition,
@@ -128,7 +128,7 @@ regressions and is no longer a blind test.
 
 **Offline evaluation**
 
-`npm test` includes three invented JPEGs from `bench/receipts/page.html`
+`npm test` includes four invented JPEGs from `bench/receipts/page.html`
 and needs no saved dataset. If local cases and saved answers are available,
 run `npm run eval:receipts:offline` for dev and holdout. Use
 `npm run eval:receipts:offline -- dev holdout real --stress` to include
@@ -268,7 +268,9 @@ wait for the role check. Role changes and join/leave updates clear the local
 cache, writes recheck answers older than 30 seconds, and a membership lookup
 times out after four seconds. The page retries a membership 503 twice.
 Re-run `/setup` after deploying this version so the webhook requests
-`chat_member` updates.
+`chat_member` updates. A request body over 16 KB is refused with 413, by its
+declared length before sign-in is checked and by its actual length once read,
+and a body that is not a JSON object is read as empty.
 
 Join and Leave read and change the live court in one conditional D1 batch,
 checking the start time, chat, current capacity and numeric player identity.
@@ -293,7 +295,8 @@ of ours still says something went wrong.
 ## Upgrading a live database
 
 `npm run db:init` runs `schema.sql`, which is entirely `IF NOT EXISTS`: safe on a
-live database, and it creates every table and index. What it cannot do is add a
+live database, and it creates every table and index (on a database from before
+024 it fails until 024 has run; see below). What it cannot do is add a
 column to a table that already exists, so an existing database also needs the
 migrations, or the pinned board and every new booking fail at runtime:
 
@@ -327,8 +330,22 @@ npm run db:migrate:026
 npm run db:migrate:027
 npm run db:migrate:028
 npm run db:migrate:029
+npm run db:init
 npm run db:verify
 ```
+
+Run `db:init` again after the migrations. On a database from before 024 the
+first run stops at the index on `bookings.creation_token`, a column 024 adds,
+and the whole file rolls back. That rollback is wanted: the same file holds
+triggers that read 024's columns. The second run, once 024 is in, creates
+what the first could not, such as the `heartbeat` table behind the health
+check, which databases created between 13 and 25 Aug 2026 never got from a
+migration.
+
+None of this upgrades a database created before 13 Aug 2026. Its schema had
+no rosters, tab or sent-message tables, which only `schema.sql` creates, so
+the migrations that alter them fail, 024 never runs, and the second
+`db:init` fails as the first did.
 
 For existing installations, inspect the live schema first and run only missing
 migrations. The screenshot deployment already included 027–029 before the

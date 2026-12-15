@@ -142,3 +142,28 @@ it('keeps a lost-token error completion pending rather than acknowledging the ne
   expect(row.reminder_synced_revision).toBe(2);
   expect(row.reminder_retry_at).toBe(0);
 });
+
+// A reminder somebody deleted in the group can never be edited again. Retrying
+// it every minute kept maintenance from skipping idle minutes until the court
+// ended, which after an evening-before reminder is most of a day.
+it.each(['Bad Request: message to edit not found', "Bad Request: message can't be edited"])(
+  'stops retrying a reminder Telegram will never edit (%s)', async (description) => {
+    let attempts = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+      if (String(url).endsWith('/editMessageText') && JSON.parse(init.body).message_id === 100) {
+        attempts++;
+        return new Response(JSON.stringify({ ok: false, error_code: 400, description }));
+      }
+      return response();
+    }));
+    await refreshReminders(env, 1);
+    const row = sql.prepare('SELECT * FROM sent_messages WHERE message_id = 100').get();
+    expect(attempts).toBe(1);
+    expect(row.reminder_retry_at).toBe(0);
+    expect(row.reminder_synced_revision).toBe(row.reminder_revision);
+    expect(row.reminder_edit_token).toBeNull();
+    // Nothing is left for the every-minute pass to retry.
+    vi.setSystemTime(now + 61000);
+    await runMaintenance({ ...env, DB: d1(sql) }, now + 61000);
+    expect(attempts).toBe(1);
+  });

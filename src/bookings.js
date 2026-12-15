@@ -720,7 +720,10 @@ function scheduleHtml(env, chatId, bookings, rosters, tz, now) {
 // redrawn every morning, so a relative day never goes stale.
 function scheduleDay(epochMs, tz, now) {
   if (isSameLocalDay(epochMs, now, tz)) return 'Today';
-  if (isSameLocalDay(epochMs, now + 24 * 60 * 60 * 1000, tz)) return 'Tomorrow';
+  // Noon on the next local date: 24 hours from late evening can skip a day
+  // that the clocks shorten.
+  const today = localParts(now, tz);
+  if (isSameLocalDay(epochMs, zonedEpoch(today.y, today.mo, today.d + 1, 12, 0, tz), tz)) return 'Tomorrow';
   return shortDate(epochMs, tz);
 }
 
@@ -771,6 +774,14 @@ async function drawBoard(env, chatId, now) {
     } catch (error) {
       outcome = { chat, error };
     }
+    // serializedRedraw keeps this isolate's redraws in order, but the cron and
+    // a webhook run in separate Workers. One that read before the other's
+    // change can land its drawing last: a court missing, a roster out of date,
+    // or the board taken down while a court is booked. So the drawing is read
+    // back against the database once it is up, beside the announcement's own
+    // reads, and one already out of date is left to maintenance to redraw
+    // within the minute. A failed redraw is queued below already.
+    const outdated = outcome.error ? null : boardOutdated(env, chatId, chat, now, html);
     // The pinned ids as they stand now, so the announcement need not read
     // them again: the board's is whatever was just drawn, or still the old
     // one when the redraw failed.
@@ -782,6 +793,10 @@ async function drawBoard(env, chatId, now) {
       ? { column: 'board_message_id', html, replyMarkup } : undefined;
     try { await syncAnnouncements(env, chat, now, { pinned: known, drawn }); }
     catch (error) { console.log(`Announcement refresh failed: ${error.message || error}`); }
+    if (outdated && await outdated) {
+      try { await queuePinnedRefresh(env, chat, 'board'); }
+      catch (error) { console.log(`Could not queue board redraw for chat ${chat}: ${error.stack || error}`); }
+    }
     return outcome;
   }));
   for (const outcome of outcomes.filter((item) => item.error)) {
@@ -803,6 +818,17 @@ async function drawBoard(env, chatId, now) {
   // The acting chat's pinned id comes back, so a command can say whether a
   // board exists at all — null means nothing is booked and nothing is pinned.
   return acting ? acting.id : null;
+}
+
+// Whether the board drawn in `chat` already differs from what the database
+// holds. Never throws: the drawing is up, and this only decides a retry.
+async function boardOutdated(env, chatId, chat, now, html) {
+  try {
+    return (await renderBoard(env, chatId, now)).htmlFor(chat) !== html;
+  } catch (error) {
+    console.log(`Board check after redraw failed: ${error.stack || error}`);
+    return false;
+  }
 }
 
 function bookingLabel(booking, tz) {
@@ -1524,6 +1550,10 @@ const PERMANENT_REFUSAL = /blocked|not found|not a member|not_participant|forbid
 // it became a supergroup under a new id. None of it clears up on a retry.
 const CHAT_GONE = /forbidden|chat not found|bot was kicked|bot is not a member|group chat was upgraded/i;
 
+// A reminder edit that no retry can fix: the message was deleted, or it is
+// no longer the bot's to edit.
+const REMINDER_BEYOND_EDITING = /message to edit not found|message can.t be edited/i;
+
 // Telegram falls back to an ordinary group message when it cannot deliver an
 // ephemeral one. Anything addressed to one person — a receipt with the roster on
 // it, a reminder, a removal notice — would then sit in the group instead, so the
@@ -1823,7 +1853,13 @@ export function refreshReminders(env, bookingId) {
           editAttempted = true;
           const edited = await editMessage(env, row.chat_id, row.message_id,
             reminderBody(row.reminder_head, roster));
-          if (!edited.ok && !/not modified/i.test(String(edited.description || ''))) {
+          const refusal = String(edited.description || '');
+          // Deleted in the group, or no longer the bot's to edit: no retry
+          // will ever land, so it is acknowledged as drawn rather than
+          // retried every minute until the court ends.
+          if (!edited.ok && REMINDER_BEYOND_EDITING.test(refusal)) {
+            console.log(`Reminder ${row.chat_id}/${row.message_id} can no longer be edited: ${refusal}`);
+          } else if (!edited.ok && !/not modified/i.test(refusal)) {
             console.log(`Reminder ${row.chat_id}/${row.message_id} not updated: ${edited.description}`);
             const released = await env.DB.prepare(`UPDATE sent_messages SET reminder_retry_at = ?,
               reminder_edit_token = NULL, reminder_edit_until = 0
@@ -2528,14 +2564,23 @@ async function sendOverdueTabNoticesFor(env, now, chatId, fallbackChat) {
     const html = await tabNoticeHtml(env, chatId, slug, tz, now);
     const outcome = await sendPrivately(env, target, html, entry.user_id, deleteAfter,
       { replyMarkup: OK_MARKUP });
+    // A month whose notice Telegram kept refusing waits for the person's next
+    // post. This one covers the same balance, so once it may have landed that
+    // older month would be a second ask.
+    const supersedeOtherMonths = () => env.DB.prepare(
+      `UPDATE monthly_notice_deliveries SET status = 'delivered', last_error = ?
+       WHERE chat_id = ? AND slug = ? AND month != ? AND status IN ('pending', 'sending')`
+    ).bind('superseded by a later notice', chatId, slug, month).run();
     if (outcome === 'private' || outcome === 'refused') {
       await settle(outcome === 'private' ? 'delivered' : 'refused');
+      if (outcome === 'private') await supersedeOtherMonths();
       continue;
     }
     // Sent blind closes the row whatever happened, and a timed-out copy may
     // have landed: asking again would nag whoever did read it.
     if (outcome === 'uncertain') {
       await settle('delivered', 'Telegram timed out; may have arrived');
+      await supersedeOtherMonths();
       continue;
     }
     failures += 1;
@@ -2579,7 +2624,12 @@ export async function deliverSightedTabNotice(env, chatId, from, now = Date.now(
      WHERE chat_id = ? AND month = ? AND slug = ?`
   ).bind(status, status === 'delivered' && !error ? now : null, error,
     dataChat, due.month, due.slug).run();
-  const entry = (await tabBalances(env, chatId)).find((row) => row.slug === due.slug);
+  const balances = await tabBalances(env, chatId);
+  // Somebody the tab knew only by @handle has the handle's charges moved to
+  // their account id by their first post (ledger_alias_claim), before this
+  // runs, so a notice queued under the handle finds its balance under the id.
+  const entry = balances.find((row) => row.slug === due.slug)
+    || (due.slug !== slugs[0] ? balances.find((row) => row.slug === slugs[0]) : undefined);
   if (entry && entry.user_id && Number(entry.user_id) !== Number(from.id)) {
     // The handle now belongs to somebody else; the balance does not.
     await settle('pending');
@@ -2590,7 +2640,7 @@ export async function deliverSightedTabNotice(env, chatId, from, now = Date.now(
     return;
   }
   const tz = await getTimezone(env, chatId);
-  const html = await tabNoticeHtml(env, dataChat, due.slug, tz, now);
+  const html = await tabNoticeHtml(env, dataChat, entry.slug, tz, now);
   // Sent to the chat the person is in right now — the one place an ephemeral
   // message is certain to be looked at — and cleared with the day's receipts.
   const outcome = await sendPrivately(env, chatId, html, from.id, endOfLocalDay(now, tz),
@@ -2600,12 +2650,15 @@ export async function deliverSightedTabNotice(env, chatId, from, now = Date.now(
     // the thing this notice must never be.
     await settle(outcome === 'refused' ? 'refused' : 'delivered',
       outcome === 'uncertain' ? 'Telegram timed out; may have arrived' : null);
-    // Older months still queued for the same person would be a second ask on
-    // their next post, for a balance this notice already covers.
+    // Older months still queued for the same person, or this month under
+    // their other spelling, would be a second ask on their next post, for a
+    // balance this notice already covers.
     await env.DB.prepare(
       `UPDATE monthly_notice_deliveries SET status = 'delivered', last_error = ?
-       WHERE chat_id = ? AND slug IN (?, ?) AND month < ? AND status IN ('pending', 'sending')`
-    ).bind('superseded by a later notice', dataChat, slugs[0], slugs[1] || slugs[0], due.month).run();
+       WHERE chat_id = ? AND slug IN (?, ?) AND status IN ('pending', 'sending')
+         AND (month < ? OR (month = ? AND slug != ?))`
+    ).bind('superseded by a later notice', dataChat, slugs[0], slugs[1] || slugs[0],
+      due.month, due.month, due.slug).run();
     return;
   }
   await settle('pending', `Telegram delivery ${outcome}`);

@@ -212,6 +212,56 @@ describe('ActiveSG screenshot booking', () => {
     expect(roster().reduce((total, player) => total + player.heads, 0)).toBe(3);
   });
 
+  // Automatic import is limited to the next 14 days and at most two hours.
+  // Every other check agrees on these, so only that limit sends them to review.
+  it.each([
+    ['more than 14 days ahead', 'Wed, 30 Dec, 9:00 pm', '30 Dec, 9:00 pm'],
+    ['longer than two hours', 'Sun, 13 Dec, 7:00 pm - 9:30 pm', '13 Dec, 7:00 pm'],
+  ])('sends a fully verified booking %s to review instead of adding it', async (_, when, paid) => {
+    readDetails = vi.fn(async () => ({ result: { answer: JSON.stringify({ ...receipt, when }) } }));
+    slot.when = when;
+    payment.slot = paid;
+    await handleUpdate(env, { message: photoCommand });
+    onlyDraft();
+    expect(privateMessages().at(-1).text).toContain('looks unusual');
+    expect(reviews()[0].size).toBeGreaterThan(0);
+  });
+
+  // Telegram's own size fields can be missing; the downloaded bytes decide.
+  it.each([
+    ['over 5 MB with no size given anywhere', () => {
+      const big = new Uint8Array(5 * 1024 * 1024 + 1);
+      big.set(sample.subarray(0, 4));
+      return big;
+    }, 'too large'],
+    ['neither a JPEG nor a PNG', () => new TextEncoder().encode('GIF89a not a screenshot'), 'JPEG or PNG'],
+  ])('refuses an image %s before any recognition', async (_, bytes, refusal) => {
+    const body = bytes();
+    const telegramFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (url, init) =>
+      url.includes('/file/bot') ? new Response(body) : telegramFetch(url, init)));
+    await handleUpdate(env, { message: photoCommand });
+    expect(env.AI.run).not.toHaveBeenCalled();
+    expect(bookings()).toEqual([]);
+    expect(privateMessages().at(-1).text).toContain(refusal);
+  });
+
+  // The test below never had a photo to discard: the 01 cross-check already
+  // blanks the court, so the review is partial and saves no crop. This one
+  // starts from a review that holds a photo and changes the court alone.
+  it('leaves the saved photo off when only the court is changed in a review', async () => {
+    payment.sport = 'Tennis';
+    await handleUpdate(env, { message: photoCommand });
+    onlyDraft();
+    expect(reviews()[0].size).toBeGreaterThan(0);
+    await tap(from, 'bw:1:x:c');
+    await tap(from, 'bw:1:c:0');
+    await tap(from, 'bw:1:y');
+    expect(bookings()).toMatchObject([{ court: '1', screenshot_file_id: null }]);
+    expect(sql.prepare('SELECT count(*) AS n FROM booking_screenshot_crops').get().n).toBe(0);
+    expect(reviews()).toEqual([]);
+  });
+
   it('discards mismatched proof if the court is changed during review', async () => {
     slot.court = 'Squash Court 01';
     await handleUpdate(env, { message: photoCommand });
@@ -679,6 +729,15 @@ describe('ActiveSG screenshot booking', () => {
       onlyDraft();
       expect(privateMessages().at(-1).text).toContain('heading was not visible');
     });
+
+  // Any two-word answer used to count as another sport, so "Squash court"
+  // refused a valid squash booking outright.
+  it.each(['Squash court', 'squash courts.'])('reads a sport answer of %j as squash', async sport => {
+    readSport.mockResolvedValue({ answer: sport });
+    await handleUpdate(env, { message: photoCommand });
+    expect(bookings()).toHaveLength(1);
+    expect(privateMessages().some(m => m.text.includes('not a squash booking'))).toBe(false);
+  });
 
   it.each(['Tennis', 'Badminton', 'Table Tennis'])('refuses a %s booking read as a squash court', async sport => {
     readSport.mockResolvedValue({ answer: sport });
